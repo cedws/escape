@@ -1,0 +1,24 @@
+[package]
+name = "escape-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+escape-core.workspace = true
+escape-proto.workspace = true
+clap.workspace = true
+libc.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "escc"
+path = "src/bin/escc.rs"
+
+[[bin]]
+name = "escd"
+path = "src/bin/escd.rs"

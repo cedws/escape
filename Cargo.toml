@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/proto", "crates/core", "crates/sim", "crates/cli"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "ISC"
+rust-version = "1.85"
+
+[workspace.dependencies]
+escape-proto = { path = "crates/proto" }
+escape-core = { path = "crates/core" }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+rand = "0.9"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
