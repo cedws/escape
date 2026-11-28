@@ -203,11 +203,10 @@ pub fn run(case: &ModeCase, cfg: &SimConfig) -> Result<SimResult, String> {
     let mut up_done_us: Option<u64> = None;
 
     loop {
-        while let Some(at) = sched.heap.peek().map(|e| e.0.at) {
-            if at > now_us {
+        while sched.heap.peek().is_some_and(|e| e.0.at <= now_us) {
+            let Some(Reverse(ev)) = sched.heap.pop() else {
                 break;
-            }
-            let Reverse(ev) = sched.heap.pop().unwrap();
+            };
             let now_s = now_us as f64 / 1e6;
             match ev.dir {
                 Dir::Query => {

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Simulated-network benchmark for the escape tunnel"
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 escape-core.workspace = true
@@ -13,3 +16,9 @@ rand.workspace = true
 [[bin]]
 name = "escape-bench"
 path = "src/bin/escape-bench.rs"
+
+[package.metadata.dist]
+dist = false
+
+[lints]
+workspace = true

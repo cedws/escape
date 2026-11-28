@@ -292,12 +292,9 @@ impl Endpoint {
         if self.role != Role::Client || self.key.is_none() || self.authenticated || self.auto_mode {
             return;
         }
-        if self.auth_nonce.is_none() {
-            self.auth_nonce = Some(random_nonce());
-        }
+        let nonce = *self.auth_nonce.get_or_insert_with(random_nonce);
         if now >= self.last_auth_sent + AUTH_RETRY_SECS {
             self.last_auth_sent = now;
-            let nonce = self.auth_nonce.unwrap();
             let mut payload = Vec::with_capacity(1 + AUTH_NONCE_LEN);
             payload.push(AUTH_REQUEST);
             payload.extend_from_slice(&nonce);

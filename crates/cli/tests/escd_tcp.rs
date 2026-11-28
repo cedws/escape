@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 //! Runs the real `escd` binary and talks DNS-over-TCP to it directly.
 
 use std::net::{Ipv4Addr, SocketAddr};

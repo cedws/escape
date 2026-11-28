@@ -4,8 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+description = "Escape tunnel endpoints, wire-mode selection and stream mux"
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 escape-proto.workspace = true
 rand.workspace = true
 thiserror.workspace = true
+
+[package.metadata.dist]
+dist = false
+
+[lints]
+workspace = true

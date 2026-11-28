@@ -89,6 +89,17 @@ The server sends TUN traffic to its most recently active client, so use TUN
 mode with one client at a time. SOCKS5 works with many clients, and both modes
 can run at once.
 
+## Docker
+
+Tagged releases publish a server image to `ghcr.io/cedws/escape`. It runs
+`escd` and suits SOCKS5 mode (TUN needs extra privileges and tools the image
+doesn't have):
+
+```sh
+docker run -d -p 53:53/udp -p 53:53/tcp ghcr.io/cedws/escape \
+  --domain t.example.com --key 'a long shared secret' --no-tun
+```
+
 ## Useful options
 
 | Option | Where | Purpose |
@@ -122,7 +133,11 @@ more logging.
 ## Development
 
 ```sh
-cargo test --workspace
-cargo clippy --all-targets -- -D warnings
+just check                                # fmt check, clippy and tests, as CI runs them
 cargo run --release --bin escape-bench    # simulated throughput per wire mode
 ```
+
+`escc --version` and `escd --version` show the git commit and build time.
+Pushing a version tag such as `v0.1.0` builds release binaries with
+[cargo-dist](https://github.com/axodotdev/cargo-dist) and publishes the Docker
+image.

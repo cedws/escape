@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -25,8 +25,14 @@ use tracing::{info, warn};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Locks the shared state. A panic aborts the process in release builds, so a
+/// poisoned lock only shows up in tests, where carrying on is fine.
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Parser, Debug)]
-#[command(name = "escd", about = "Escape tunnel server")]
+#[command(name = "escd", about = "Escape tunnel server", version = escape_cli::VERSION)]
 struct Args {
     #[arg(long, default_value = "0.0.0.0:53")]
     listen: SocketAddr,
@@ -775,7 +781,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut sweep = tokio::time::interval(period);
         loop {
             sweep.tick().await;
-            let evicted = sweep_state.lock().unwrap().evict_idle(Instant::now());
+            let evicted = lock(&sweep_state).evict_idle(Instant::now());
             if evicted > 0 {
                 info!("evicted {evicted} idle session(s)");
             }
@@ -786,7 +792,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let task_state = state.clone();
     tokio::spawn(async move {
         while let Some(event) = task_rx.recv().await {
-            let mut st = task_state.lock().unwrap();
+            let mut st = lock(&task_state);
             st.handle_task_event(event);
         }
     });
@@ -794,7 +800,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_tun = state.clone();
     tokio::spawn(async move {
         while let Some(pkt) = tun_in_rx.recv().await {
-            let mut st = state_tun.lock().unwrap();
+            let mut st = lock(&state_tun);
             st.downstream(&pkt);
         }
     });
@@ -827,7 +833,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let key = session_key(session, 2);
                 let (frames, records) = {
-                    let mut st = udp_state.lock().unwrap();
+                    let mut st = lock(&udp_state);
                     let now = st.now();
                     let Some(ep) = st.endpoint(session, 2) else {
                         continue;
@@ -837,7 +843,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (frames, records)
                 };
                 let opens = {
-                    let mut st = udp_state.lock().unwrap();
+                    let mut st = lock(&udp_state);
                     st.handle_incoming(key, records.mux)
                 };
                 spawn_opens(opens, &udp_task_tx, &udp_acl, idle);
@@ -849,7 +855,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 if echo {
-                    let mut st = udp_state.lock().unwrap();
+                    let mut st = lock(&udp_state);
                     if let Some(ep) = st.endpoint(session, 2) {
                         for pkt in &records.packets {
                             let _ = ep.queue_packet(pkt);
@@ -868,7 +874,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let key = session_key(session, 0);
             let reply = {
-                let mut st = udp_state.lock().unwrap();
+                let mut st = lock(&udp_state);
                 let now = st.now();
                 let Some(ep) = st.endpoint(session, 0) else {
                     continue;
@@ -878,7 +884,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match reply {
                 Ok(reply) => {
                     let opens = {
-                        let mut st = udp_state.lock().unwrap();
+                        let mut st = lock(&udp_state);
                         st.handle_incoming(key, reply.mux)
                     };
                     spawn_opens(opens, &udp_task_tx, &udp_acl, idle);
@@ -886,7 +892,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         udp_errors.report("udp send", &e);
                     }
                     if echo {
-                        let mut st = udp_state.lock().unwrap();
+                        let mut st = lock(&udp_state);
                         if let Some(ep) = st.endpoint(session, 0) {
                             for pkt in &reply.packets {
                                 let _ = ep.queue_packet(pkt);
@@ -954,7 +960,7 @@ async fn handle_tcp(
         };
         let key = session_key(session, 1);
         let reply = {
-            let mut st = state.lock().unwrap();
+            let mut st = lock(&state);
             let now = st.now();
             let Some(ep) = st.endpoint(session, 1) else {
                 continue;
@@ -964,7 +970,7 @@ async fn handle_tcp(
         match reply {
             Ok(reply) => {
                 let opens = {
-                    let mut st = state.lock().unwrap();
+                    let mut st = lock(&state);
                     st.handle_incoming(key, reply.mux)
                 };
                 spawn_opens(opens, &task_tx, &acl, idle);
@@ -972,7 +978,7 @@ async fn handle_tcp(
                 stream.write_all(&n.to_be_bytes()).await?;
                 stream.write_all(&reply.wire).await?;
                 if echo {
-                    let mut st = state.lock().unwrap();
+                    let mut st = lock(&state);
                     if let Some(ep) = st.endpoint(session, 1) {
                         for pkt in &reply.packets {
                             let _ = ep.queue_packet(pkt);

@@ -7,6 +7,8 @@ edition = "2024"
 version = "0.1.0"
 license = "ISC"
 rust-version = "1.85"
+repository = "https://github.com/cedws/escape"
+publish = false
 
 [workspace.dependencies]
 escape-proto = { path = "crates/proto" }
@@ -19,7 +21,20 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[workspace.lints.rust]
+# Only the TUN device code needs unsafe (ioctl); it opts in with an allow.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+
 [profile.release]
-lto = "thin"
 codegen-units = 1
+lto = "thin"
 panic = "abort"
+strip = true
+
+[profile.dist]
+inherits = "release"
+lto = "thin"
