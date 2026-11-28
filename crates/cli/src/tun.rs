@@ -1,3 +1,5 @@
+#![allow(unsafe_code)] // ioctl and raw fd handling for the TUN device
+
 use std::io::{self, Read, Write};
 use std::process::Command;
 

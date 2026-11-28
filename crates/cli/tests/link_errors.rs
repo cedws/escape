@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 //! escc must ride out a failing link between it and the server instead of
 //! exiting: a UDP port that briefly answers with ICMP "port unreachable", or a
 //! DNS-over-TCP connection that gets closed (as resolvers routinely do).

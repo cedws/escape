@@ -25,7 +25,7 @@ const LINK_DEAD_AFTER: Duration = Duration::from_secs(30);
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 
 #[derive(Parser, Debug)]
-#[command(name = "escc", about = "Escape tunnel client")]
+#[command(name = "escc", about = "Escape tunnel client", version = escape_cli::VERSION)]
 struct Args {
     #[arg(
         long,

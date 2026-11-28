@@ -12,8 +12,8 @@ fn window_frame(stream_id: u32, credit: u32) -> Vec<u8> {
 }
 
 fn decode_u32(payload: &[u8]) -> Result<u32, MuxError> {
-    let bytes = payload.get(..4).ok_or(MuxError::Truncated)?;
-    Ok(u32::from_be_bytes(bytes.try_into().unwrap()))
+    let bytes = payload.first_chunk().ok_or(MuxError::Truncated)?;
+    Ok(u32::from_be_bytes(*bytes))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,16 +103,15 @@ impl Flow {
 
     fn flush(&mut self, stream_id: u32, out: &mut Vec<Vec<u8>>) {
         while self.send_credit > 0 {
-            let Some(front) = self.pending.front() else {
+            let Some(front) = self.pending.front_mut() else {
                 break;
             };
             let take = front.len().min(self.send_credit as usize).min(MAX_DATA);
             let chunk = front[..take].to_vec();
-            let empty = take == front.len();
-            if empty {
+            if take == front.len() {
                 self.pending.pop_front();
             } else {
-                self.pending.front_mut().unwrap().drain(..take);
+                front.drain(..take);
             }
             self.send_credit -= take as u32;
             out.push(MuxFrame::new(stream_id, MsgType::Data, 0, &chunk).encode());

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};

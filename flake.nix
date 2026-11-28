@@ -11,6 +11,9 @@
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [ cargo rustc rustfmt clippy ];
+          # mkShell pins this to 1980 for reproducible builds; let build.rs use
+          # the real time instead.
+          shellHook = "unset SOURCE_DATE_EPOCH";
         };
       });
     };

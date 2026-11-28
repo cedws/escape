@@ -132,7 +132,7 @@ impl Sender {
         self.inflight
             .values()
             .map(|i| i.sent_at + self.rto)
-            .min_by(|a, b| a.partial_cmp(b).unwrap())
+            .min_by(f64::total_cmp)
     }
 
     pub fn poll_transmit(&mut self, now: f64, max: usize) -> Vec<OutSegment> {

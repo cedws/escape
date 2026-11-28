@@ -210,17 +210,15 @@ impl Open {
         let mut pos = 0usize;
         let address = Address::decode(buf, &mut pos)?;
         let port = u16::from_be_bytes(
-            buf.get(pos..pos + 2)
-                .ok_or(MuxError::Truncated)?
-                .try_into()
-                .unwrap(),
+            *buf.get(pos..)
+                .and_then(|b| b.first_chunk())
+                .ok_or(MuxError::Truncated)?,
         );
         pos += 2;
         let credit = u32::from_be_bytes(
-            buf.get(pos..pos + 4)
-                .ok_or(MuxError::Truncated)?
-                .try_into()
-                .unwrap(),
+            *buf.get(pos..)
+                .and_then(|b| b.first_chunk())
+                .ok_or(MuxError::Truncated)?,
         );
         pos += 4;
         if pos != buf.len() {
