@@ -223,7 +223,8 @@ impl TunDevice {
     fn open_linux(requested: Option<&str>) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
 
-        const TUNSETIFF: libc::c_ulong = 0x4004_54CA;
+        // ioctl takes an unsigned long request on glibc but an int on musl.
+        const TUNSETIFF: libc::Ioctl = 0x4004_54CA;
         const IFF_TUN: libc::c_short = 0x0001;
         const IFF_NO_PI: libc::c_short = 0x1000;
 
