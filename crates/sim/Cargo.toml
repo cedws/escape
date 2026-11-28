@@ -1,0 +1,15 @@
+[package]
+name = "escape-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+escape-core.workspace = true
+escape-proto.workspace = true
+rand.workspace = true
+
+[[bin]]
+name = "escape-bench"
+path = "src/bin/escape-bench.rs"
