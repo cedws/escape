@@ -18,4 +18,9 @@ FROM cgr.dev/chainguard/static:latest
 
 COPY --from=builder /src/target/release/escd /src/target/release/escc /usr/local/bin/
 
+# The base image's non-root user by default. fly.toml overrides this because
+# binding port 53 needs root there.
+ARG RUNTIME_USER=65532
+USER ${RUNTIME_USER}
+
 ENTRYPOINT ["/usr/local/bin/escd"]
