@@ -8,8 +8,11 @@ use clap::Parser;
 use escape_cli::acl::Acl;
 use escape_cli::tun::TunDevice;
 use escape_core::{Endpoint, ServerAction, ServerMux};
-use escape_proto::dns::{Message, Name};
-use escape_proto::mode::{Transport, WireMode};
+use escape_proto::dns::{
+    CLASS_IN, Edns, Message, Name, RCODE_NOERROR, RCODE_NXDOMAIN, Record, TYPE_A, TYPE_AAAA,
+    TYPE_NS, TYPE_SOA, encode_response_full,
+};
+use escape_proto::mode::{MAX_UDP_PAYLOAD, Transport, WireMode};
 use escape_proto::mux::{
     Address, FIN_READ, FIN_WRITE, REPLY_CONNECTION_REFUSED, REPLY_GENERAL_FAILURE,
     REPLY_HOST_UNREACHABLE, REPLY_NOT_ALLOWED,
@@ -36,8 +39,33 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 struct Args {
     #[arg(long, default_value = "0.0.0.0:53")]
     listen: SocketAddr,
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        help = "bind UDP here instead of --listen (e.g. fly-global-services:53)"
+    )]
+    udp_listen: Option<String>,
     #[arg(long, help = "tunnel domain, e.g. t.example.com")]
     domain: String,
+    #[arg(
+        long,
+        env = "ESCD_PUBLIC_IP",
+        value_delimiter = ',',
+        value_name = "IP",
+        help = "answer plain A/AAAA queries with this address (repeatable); autodetected if omitted"
+    )]
+    public_ip: Vec<IpAddr>,
+    #[arg(
+        long,
+        help = "do not autodetect the public address for plain DNS answers"
+    )]
+    no_auto_ip: bool,
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "NS target advertised for the tunnel domain [default: ns.<domain>]"
+    )]
+    ns_name: Option<String>,
     #[arg(long)]
     tun: Option<String>,
     #[arg(long, default_value = "10.0.0.1")]
@@ -54,6 +82,11 @@ struct Args {
     echo: bool,
     #[arg(long, default_value_t = 128)]
     window: usize,
+    #[arg(
+        long,
+        help = "answer every UDP query immediately instead of holding idle queries for downstream data"
+    )]
+    no_lazy: bool,
     #[arg(long, value_name = "CIDR", help = "allow target CIDR (repeatable)")]
     socks_allow: Vec<String>,
     #[arg(long, value_name = "CIDR", help = "deny target CIDR (repeatable)")]
@@ -78,6 +111,8 @@ struct Args {
     max_sessions: usize,
     #[arg(
         long,
+        env = "ESCD_KEY",
+        hide_env_values = true,
         value_name = "KEY",
         help = "shared key for authentication and encryption"
     )]
@@ -153,12 +188,53 @@ impl SessionStreams {
     }
 }
 
+struct LazyQuery {
+    peer: SocketAddr,
+    query: escape_core::ServerQuery,
+}
+
+struct Outgoing {
+    wire: Vec<u8>,
+    peer: SocketAddr,
+}
+
+impl TaskEvent {
+    fn key(&self) -> (u32, u8) {
+        match self {
+            TaskEvent::OpenResult { key, .. }
+            | TaskEvent::Data { key, .. }
+            | TaskEvent::Fin { key, .. }
+            | TaskEvent::Consumed { key, .. }
+            | TaskEvent::Reset { key, .. }
+            | TaskEvent::Closed { key, .. } => *key,
+        }
+    }
+}
+
+struct StateConfig {
+    domain: Name,
+    ns_name: Name,
+    public_ips: Vec<IpAddr>,
+    plain_enabled: bool,
+    window: usize,
+    max_streams: usize,
+    key: Option<escape_proto::crypto::Key>,
+    session_idle: Duration,
+    max_sessions: usize,
+    lazy_enabled: bool,
+}
+
 struct State {
     domain: Name,
+    ns_name: Name,
+    public_ips: Vec<IpAddr>,
+    plain_enabled: bool,
     window: usize,
     sessions: HashMap<(u32, u8), Endpoint>,
     last_active: HashMap<(u32, u8), Instant>,
     streams: HashMap<(u32, u8), SessionStreams>,
+    lazy: HashMap<(u32, u8), LazyQuery>,
+    lazy_enabled: bool,
     max_streams: usize,
     key: Option<escape_proto::crypto::Key>,
     /// One clock for every endpoint. A session outlives any single TCP
@@ -169,30 +245,112 @@ struct State {
 }
 
 impl State {
-    fn new(
-        domain: Name,
-        window: usize,
-        max_streams: usize,
-        key: Option<escape_proto::crypto::Key>,
-        session_idle: Duration,
-        max_sessions: usize,
-    ) -> Self {
+    fn new(cfg: StateConfig) -> Self {
         Self {
-            domain,
-            window,
+            domain: cfg.domain,
+            ns_name: cfg.ns_name,
+            public_ips: cfg.public_ips,
+            plain_enabled: cfg.plain_enabled,
+            window: cfg.window,
             sessions: HashMap::new(),
             last_active: HashMap::new(),
             streams: HashMap::new(),
-            max_streams: max_streams.max(1),
-            key,
+            lazy: HashMap::new(),
+            lazy_enabled: cfg.lazy_enabled,
+            max_streams: cfg.max_streams.max(1),
+            key: cfg.key,
             clock: Instant::now(),
-            session_idle,
-            max_sessions: max_sessions.max(1),
+            session_idle: cfg.session_idle,
+            max_sessions: cfg.max_sessions.max(1),
+        }
+    }
+
+    fn set_public_ips(&mut self, ips: Vec<IpAddr>) {
+        if !ips.is_empty() {
+            self.public_ips = ips;
+            self.plain_enabled = true;
         }
     }
 
     fn now(&self) -> f64 {
         self.clock.elapsed().as_secs_f64()
+    }
+
+    /// Answers ordinary DNS queries for the tunnel domain itself, so that
+    /// resolvers can follow the delegation and clients can discover the
+    /// authoritative address without speaking the tunnel protocol.
+    fn plain_reply(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        if !self.plain_enabled {
+            return None;
+        }
+        let msg = Message::parse(wire).ok()?;
+        let q = msg.questions.first()?;
+        if q.qclass != CLASS_IN {
+            return None;
+        }
+        if q.name != self.domain && !q.name.ends_with(&self.domain) {
+            return None;
+        }
+
+        let mut answers = Vec::new();
+        let mut authority = Vec::new();
+        let mut rcode = RCODE_NOERROR;
+        let at_apex = q.name.eq_ignore_ascii_case(&self.domain);
+        let at_ns = q.name.eq_ignore_ascii_case(&self.ns_name);
+        if at_apex || at_ns {
+            match q.qtype {
+                TYPE_A => {
+                    for ip in &self.public_ips {
+                        if let IpAddr::V4(v4) = ip {
+                            answers.push(Record::new(
+                                q.name.clone(),
+                                TYPE_A,
+                                60,
+                                v4.octets().to_vec(),
+                            ));
+                        }
+                    }
+                }
+                TYPE_AAAA => {
+                    for ip in &self.public_ips {
+                        if let IpAddr::V6(v6) = ip {
+                            answers.push(Record::new(
+                                q.name.clone(),
+                                TYPE_AAAA,
+                                60,
+                                v6.octets().to_vec(),
+                            ));
+                        }
+                    }
+                }
+                TYPE_NS if at_apex => {
+                    let mut rdata = Vec::new();
+                    self.ns_name.encode(&mut rdata);
+                    answers.push(Record::new(q.name.clone(), TYPE_NS, 300, rdata));
+                }
+                TYPE_SOA if at_apex => answers.push(soa_record(&self.domain, &self.ns_name)),
+                _ => {}
+            }
+            if answers.is_empty() {
+                authority.push(soa_record(&self.domain, &self.ns_name));
+            }
+        } else {
+            rcode = RCODE_NXDOMAIN;
+            authority.push(soa_record(&self.domain, &self.ns_name));
+        }
+
+        let edns = msg
+            .opt_udp_payload()
+            .map(|p| Edns::new(p.clamp(512, MAX_UDP_PAYLOAD)));
+        Some(encode_response_full(
+            msg.id,
+            &msg.questions,
+            answers,
+            authority,
+            edns.as_ref(),
+            true,
+            rcode,
+        ))
     }
 
     /// Drops a session's endpoint and its SOCKS streams. Dropping the stream
@@ -202,6 +360,7 @@ impl State {
         self.sessions.remove(&key);
         self.last_active.remove(&key);
         self.streams.remove(&key);
+        self.lazy.remove(&key);
     }
 
     /// Evicts every session that has sent nothing for `session_idle`. Clients
@@ -248,7 +407,7 @@ impl State {
         self.sessions.get_mut(&key)
     }
 
-    fn downstream(&mut self, packet: &[u8]) {
+    fn downstream(&mut self, packet: &[u8]) -> Option<Outgoing> {
         let key = self
             .last_active
             .iter()
@@ -257,6 +416,80 @@ impl State {
         if let Some(key) = key {
             if let Some(ep) = self.sessions.get_mut(&key) {
                 let _ = ep.queue_packet(packet);
+            }
+            return self.flush_lazy(key);
+        }
+        None
+    }
+
+    fn hold_lazy(&mut self, key: (u32, u8), peer: SocketAddr, query: escape_core::ServerQuery) {
+        if self.lazy_enabled && key.1 == 0 {
+            self.lazy.insert(key, LazyQuery { peer, query });
+        }
+    }
+
+    /// Sends this query's response, or keeps the query in hand when there is
+    /// nothing to send yet. Downstream data flushes the held query later.
+    fn respond_and_hold(
+        &mut self,
+        key: (u32, u8),
+        peer: SocketAddr,
+        query: escape_core::ServerQuery,
+    ) -> Vec<Outgoing> {
+        if key.1 != 0 {
+            return Vec::new();
+        }
+        self.lazy.remove(&key);
+        let now = self.now();
+        let reply = match self.sessions.get_mut(&key) {
+            Some(ep) => match ep.server_respond(&query, now) {
+                Ok(reply) => Some(reply),
+                Err(e) => {
+                    warn!("response: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        match reply {
+            Some(reply) if reply.deferred && query.caps.is_none() && self.lazy_enabled => {
+                self.hold_lazy(key, peer, query);
+                Vec::new()
+            }
+            Some(reply) => vec![Outgoing {
+                wire: reply.wire,
+                peer,
+            }],
+            None => Vec::new(),
+        }
+    }
+
+    /// Answers a held UDP query when downstream data becomes available.
+    fn flush_lazy(&mut self, key: (u32, u8)) -> Option<Outgoing> {
+        if !self.lazy_enabled || key.1 != 0 {
+            return None;
+        }
+        let held = self.lazy.remove(&key)?;
+        let peer = held.peer;
+        let now = self.now();
+        let reply = match self.sessions.get_mut(&key) {
+            Some(ep) => match ep.server_respond(&held.query, now) {
+                Ok(reply) => Some(reply),
+                Err(e) => {
+                    warn!("lazy response: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        match reply {
+            Some(reply) if !reply.deferred => Some(Outgoing {
+                wire: reply.wire,
+                peer,
+            }),
+            _ => {
+                self.lazy.insert(key, held);
+                None
             }
         }
     }
@@ -338,7 +571,8 @@ impl State {
         opens
     }
 
-    fn handle_task_event(&mut self, event: TaskEvent) {
+    fn handle_task_event(&mut self, event: TaskEvent) -> Vec<Outgoing> {
+        let event_key = event.key();
         match event {
             TaskEvent::OpenResult {
                 key,
@@ -416,6 +650,7 @@ impl State {
                 }
             }
         }
+        self.flush_lazy(event_key).into_iter().collect()
     }
 }
 
@@ -454,6 +689,18 @@ fn session_of(wire: &[u8], domain: &Name) -> Option<[u8; 4]> {
     let prefix = q.name.strip_suffix(domain)?;
     let label = prefix.first()?;
     escape_proto::name::parse_session_label(label)
+}
+
+fn soa_record(domain: &Name, ns: &Name) -> Record {
+    let mut rdata = Vec::new();
+    ns.encode(&mut rdata);
+    let rname = Name::from_dotted(&format!("hostmaster.{}", domain.to_dotted()))
+        .unwrap_or_else(|_| ns.clone());
+    rname.encode(&mut rdata);
+    for value in [1u32, 3600, 600, 86400, 60] {
+        rdata.extend_from_slice(&value.to_be_bytes());
+    }
+    Record::new(domain.clone(), TYPE_SOA, 60, rdata)
 }
 
 fn session_key(session: [u8; 4], kind: u8) -> (u32, u8) {
@@ -689,6 +936,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
     let domain = Name::from_dotted(&args.domain)?;
+    let ns_name = match &args.ns_name {
+        Some(name) => Name::from_dotted(name)?,
+        None => {
+            let mut labels = vec![b"ns".to_vec()];
+            labels.extend(domain.labels.iter().cloned());
+            Name::from_labels(labels)?
+        }
+    };
+    let explicit_ips = args.public_ip.clone();
+    let plain_enabled = !explicit_ips.is_empty();
     let acl = Acl::new(
         &args.socks_allow,
         &args.socks_deny,
@@ -766,14 +1023,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let session_idle = Duration::from_secs(args.session_idle_secs.max(1));
-    let state = Arc::new(Mutex::new(State::new(
-        domain.clone(),
-        args.window,
-        args.socks_max_streams,
+    let lazy_enabled = !args.no_lazy;
+    let state = Arc::new(Mutex::new(State::new(StateConfig {
+        domain: domain.clone(),
+        ns_name,
+        public_ips: explicit_ips,
+        plain_enabled,
+        window: args.window,
+        max_streams: args.socks_max_streams,
         key,
         session_idle,
-        args.max_sessions,
-    )));
+        max_sessions: args.max_sessions,
+        lazy_enabled,
+    })));
+
+    if !plain_enabled && !args.no_auto_ip {
+        let auto_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let ips = escape_cli::public_ip::detect().await;
+                if !ips.is_empty() {
+                    info!("autodetected public address(es): {ips:?}");
+                    lock(&auto_state).set_public_ips(ips);
+                    break;
+                }
+                warn!("could not autodetect a public address; retrying in 60s");
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+    } else if !plain_enabled {
+        info!("plain DNS answers disabled (no --public-ip and --no-auto-ip)");
+    }
 
     let sweep_state = state.clone();
     tokio::spawn(async move {
@@ -788,25 +1068,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let (lazy_tx, mut lazy_rx) = mpsc::unbounded_channel::<Outgoing>();
     let (task_tx, mut task_rx) = mpsc::unbounded_channel::<TaskEvent>();
     let task_state = state.clone();
+    let task_lazy = lazy_tx.clone();
     tokio::spawn(async move {
         while let Some(event) = task_rx.recv().await {
-            let mut st = lock(&task_state);
-            st.handle_task_event(event);
+            let outgoing = {
+                let mut st = lock(&task_state);
+                st.handle_task_event(event)
+            };
+            for out in outgoing {
+                let _ = task_lazy.send(out);
+            }
         }
     });
 
     let state_tun = state.clone();
+    let tun_lazy = lazy_tx.clone();
     tokio::spawn(async move {
         while let Some(pkt) = tun_in_rx.recv().await {
-            let mut st = lock(&state_tun);
-            st.downstream(&pkt);
+            let outgoing = {
+                let mut st = lock(&state_tun);
+                st.downstream(&pkt)
+            };
+            if let Some(out) = outgoing {
+                let _ = tun_lazy.send(out);
+            }
         }
     });
 
-    let udp = UdpSocket::bind(args.listen).await?;
-    info!("udp listening on {}", args.listen);
+    let udp = match &args.udp_listen {
+        Some(addr) => UdpSocket::bind(addr.as_str()).await?,
+        None => UdpSocket::bind(args.listen).await?,
+    };
+    info!("udp listening on {}", udp.local_addr()?);
     let udp_state = state.clone();
     let udp_out = tun_out_tx.clone();
     let udp_domain = domain.clone();
@@ -817,14 +1113,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut buf = vec![0u8; 65535];
         let mut udp_errors = ErrorLog::default();
         loop {
-            // Errors here are per-datagram (on some platforms an ICMP error from
-            // an earlier send surfaces on the next receive), so they must not
-            // stop the listener.
-            let (n, peer) = match udp.recv_from(&mut buf).await {
-                Ok(v) => v,
-                Err(e) => {
-                    udp_errors.report("udp recv", &e);
+            let (n, peer) = tokio::select! {
+                Some(out) = lazy_rx.recv() => {
+                    if let Err(e) = udp.send_to(&out.wire, out.peer).await {
+                        udp_errors.report("udp send", &e);
+                    }
                     continue;
+                }
+                res = udp.recv_from(&mut buf) => {
+                    // Errors here are per-datagram (on some platforms an ICMP error from
+                    // an earlier send surfaces on the next receive), so they must not
+                    // stop the listener.
+                    match res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            udp_errors.report("udp recv", &e);
+                            continue;
+                        }
+                    }
                 }
             };
             if raw::is_raw(&buf[..n]) {
@@ -870,41 +1176,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let Some(session) = session_of(&buf[..n], &udp_domain) else {
+                let reply = lock(&udp_state).plain_reply(&buf[..n]);
+                if let Some(reply) = reply {
+                    if let Err(e) = udp.send_to(&reply, peer).await {
+                        udp_errors.report("udp send", &e);
+                    }
+                }
                 continue;
             };
             let key = session_key(session, 0);
-            let reply = {
+            let mut query = {
                 let mut st = lock(&udp_state);
                 let now = st.now();
                 let Some(ep) = st.endpoint(session, 0) else {
                     continue;
                 };
-                ep.server_on_query(&buf[..n], now, Transport::Udp)
-            };
-            match reply {
-                Ok(reply) => {
-                    let opens = {
-                        let mut st = lock(&udp_state);
-                        st.handle_incoming(key, reply.mux)
-                    };
-                    spawn_opens(opens, &udp_task_tx, &udp_acl, idle);
-                    if let Err(e) = udp.send_to(&reply.wire, peer).await {
-                        udp_errors.report("udp send", &e);
-                    }
-                    if echo {
-                        let mut st = lock(&udp_state);
-                        if let Some(ep) = st.endpoint(session, 0) {
-                            for pkt in &reply.packets {
-                                let _ = ep.queue_packet(pkt);
-                            }
-                        }
-                    } else {
-                        for pkt in reply.packets {
-                            let _ = udp_out.send(pkt);
-                        }
+                match ep.server_process(&buf[..n], now, Transport::Udp) {
+                    Ok(query) => query,
+                    Err(e) => {
+                        warn!("udp query: {e}");
+                        continue;
                     }
                 }
-                Err(e) => warn!("udp query: {e}"),
+            };
+            let packets = std::mem::take(&mut query.packets);
+            let mux = std::mem::take(&mut query.mux);
+            let opens = {
+                let mut st = lock(&udp_state);
+                st.handle_incoming(key, mux)
+            };
+            spawn_opens(opens, &udp_task_tx, &udp_acl, idle);
+            if echo {
+                let mut st = lock(&udp_state);
+                if let Some(ep) = st.endpoint(session, 0) {
+                    for pkt in &packets {
+                        let _ = ep.queue_packet(pkt);
+                    }
+                }
+            } else {
+                for pkt in packets {
+                    let _ = udp_out.send(pkt);
+                }
+            }
+            let outgoing = {
+                let mut st = lock(&udp_state);
+                st.respond_and_hold(key, peer, query)
+            };
+            for out in outgoing {
+                if let Err(e) = udp.send_to(&out.wire, out.peer).await {
+                    udp_errors.report("udp send", &e);
+                }
             }
         }
     });
@@ -956,41 +1277,65 @@ async fn handle_tcp(
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf).await?;
         let Some(session) = session_of(&buf, &domain) else {
+            let reply = lock(&state).plain_reply(&buf);
+            if let Some(reply) = reply {
+                let n = reply.len() as u16;
+                stream.write_all(&n.to_be_bytes()).await?;
+                stream.write_all(&reply).await?;
+            }
             continue;
         };
         let key = session_key(session, 1);
+        let mut query = {
+            let mut st = lock(&state);
+            let now = st.now();
+            let Some(ep) = st.endpoint(session, 1) else {
+                continue;
+            };
+            match ep.server_process(&buf, now, Transport::Tcp) {
+                Ok(query) => query,
+                Err(e) => {
+                    warn!("tcp {peer} query: {e}");
+                    continue;
+                }
+            }
+        };
+        let packets = std::mem::take(&mut query.packets);
+        let mux = std::mem::take(&mut query.mux);
+        let opens = {
+            let mut st = lock(&state);
+            st.handle_incoming(key, mux)
+        };
+        spawn_opens(opens, &task_tx, &acl, idle);
+        if !echo {
+            for pkt in &packets {
+                let _ = out.send(pkt.clone());
+            }
+        }
         let reply = {
             let mut st = lock(&state);
             let now = st.now();
             let Some(ep) = st.endpoint(session, 1) else {
                 continue;
             };
-            ep.server_on_query(&buf, now, Transport::Tcp)
-        };
-        match reply {
-            Ok(reply) => {
-                let opens = {
-                    let mut st = lock(&state);
-                    st.handle_incoming(key, reply.mux)
-                };
-                spawn_opens(opens, &task_tx, &acl, idle);
-                let n = reply.wire.len() as u16;
-                stream.write_all(&n.to_be_bytes()).await?;
-                stream.write_all(&reply.wire).await?;
-                if echo {
-                    let mut st = lock(&state);
-                    if let Some(ep) = st.endpoint(session, 1) {
-                        for pkt in &reply.packets {
-                            let _ = ep.queue_packet(pkt);
-                        }
-                    }
-                } else {
-                    for pkt in reply.packets {
-                        let _ = out.send(pkt);
-                    }
+            match ep.server_respond(&query, now) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    warn!("tcp {peer} response: {e}");
+                    continue;
                 }
             }
-            Err(e) => warn!("tcp {peer} query: {e}"),
+        };
+        let n = reply.wire.len() as u16;
+        stream.write_all(&n.to_be_bytes()).await?;
+        stream.write_all(&reply.wire).await?;
+        if echo {
+            let mut st = lock(&state);
+            if let Some(ep) = st.endpoint(session, 1) {
+                for pkt in &packets {
+                    let _ = ep.queue_packet(pkt);
+                }
+            }
         }
     }
 }
@@ -1000,14 +1345,130 @@ mod tests {
     use super::*;
 
     fn state(max_sessions: usize) -> State {
-        State::new(
-            Name::from_dotted("t.example.com").unwrap(),
-            128,
-            16,
-            None,
-            Duration::from_secs(60),
+        State::new(StateConfig {
+            domain: Name::from_dotted("t.example.com").unwrap(),
+            ns_name: Name::from_dotted("ns.t.example.com").unwrap(),
+            public_ips: Vec::new(),
+            plain_enabled: false,
+            window: 128,
+            max_streams: 16,
+            key: None,
+            session_idle: Duration::from_secs(60),
             max_sessions,
+            lazy_enabled: true,
+        })
+    }
+
+    fn plain_state() -> State {
+        State::new(StateConfig {
+            domain: Name::from_dotted("t.example.com").unwrap(),
+            ns_name: Name::from_dotted("tns.example.com").unwrap(),
+            public_ips: vec![
+                "203.0.113.7".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+            ],
+            plain_enabled: true,
+            window: 128,
+            max_streams: 16,
+            key: None,
+            session_idle: Duration::from_secs(60),
+            max_sessions: 16,
+            lazy_enabled: true,
+        })
+    }
+
+    fn plain_query(name: &str, qtype: u16) -> Vec<u8> {
+        escape_proto::dns::encode_query(
+            7,
+            &[escape_proto::dns::Question::new(
+                Name::from_dotted(name).unwrap(),
+                qtype,
+            )],
+            None,
+            true,
         )
+    }
+
+    #[test]
+    fn plain_a_query_returns_advertised_addresses() {
+        let st = plain_state();
+        let reply = st
+            .plain_reply(&plain_query("t.example.com", TYPE_A))
+            .unwrap();
+        let msg = Message::parse(&reply).unwrap();
+        assert_eq!(msg.id, 7);
+        assert!(msg.flags & escape_proto::dns::FLAG_AA != 0);
+        assert_eq!(msg.answers.len(), 1);
+        assert_eq!(msg.answers[0].rtype, TYPE_A);
+        assert_eq!(msg.answers[0].rdata, vec![203, 0, 113, 7]);
+    }
+
+    #[test]
+    fn plain_a_query_ignores_name_case() {
+        let st = plain_state();
+        let reply = st
+            .plain_reply(&plain_query("T.ExAmPlE.CoM", TYPE_A))
+            .unwrap();
+        let msg = Message::parse(&reply).unwrap();
+        assert_eq!(msg.rcode(), RCODE_NOERROR);
+        assert_eq!(msg.answers.len(), 1);
+        assert_eq!(msg.answers[0].rtype, TYPE_A);
+    }
+
+    #[test]
+    fn plain_aaaa_query_returns_advertised_addresses() {
+        let st = plain_state();
+        let reply = st
+            .plain_reply(&plain_query("t.example.com", TYPE_AAAA))
+            .unwrap();
+        let msg = Message::parse(&reply).unwrap();
+        assert_eq!(msg.answers.len(), 1);
+        assert_eq!(msg.answers[0].rtype, TYPE_AAAA);
+        assert_eq!(msg.answers[0].rdata.len(), 16);
+    }
+
+    #[test]
+    fn plain_ns_query_names_the_delegation() {
+        let st = plain_state();
+        let reply = st
+            .plain_reply(&plain_query("t.example.com", TYPE_NS))
+            .unwrap();
+        let msg = Message::parse(&reply).unwrap();
+        assert_eq!(msg.answers.len(), 1);
+        let rdata = msg.answers[0].rdata.clone();
+        let mut pos = 0;
+        let name = Name::decode(&rdata, &mut pos).unwrap();
+        assert_eq!(name, Name::from_dotted("tns.example.com").unwrap());
+    }
+
+    #[test]
+    fn plain_unknown_name_is_nxdomain() {
+        let st = plain_state();
+        let reply = st
+            .plain_reply(&plain_query("other.t.example.com", TYPE_A))
+            .unwrap();
+        let msg = Message::parse(&reply).unwrap();
+        assert_eq!(msg.rcode(), RCODE_NXDOMAIN);
+        assert_eq!(msg.authority.len(), 1);
+        assert_eq!(msg.authority[0].rtype, TYPE_SOA);
+    }
+
+    #[test]
+    fn plain_query_outside_domain_is_ignored() {
+        let st = plain_state();
+        assert!(
+            st.plain_reply(&plain_query("example.net", TYPE_A))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn plain_queries_are_ignored_without_advertised_addresses() {
+        let st = state(16);
+        assert!(
+            st.plain_reply(&plain_query("t.example.com", TYPE_A))
+                .is_none()
+        );
     }
 
     fn sid(n: u32) -> [u8; 4] {

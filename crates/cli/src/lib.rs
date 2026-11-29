@@ -1,5 +1,6 @@
 pub mod acl;
 pub mod discover;
+pub mod public_ip;
 pub mod socks5;
 pub mod transport;
 pub mod tun;
