@@ -12,8 +12,9 @@ use escape_core::{
     ClientAction, ClientMux, Endpoint, choose_mode, downgrade, mode_code_for, tcp_mode_from_caps,
 };
 use escape_proto::dns::{Message, Name};
-use escape_proto::mode::WireMode;
+use escape_proto::mode::{MAX_UDP_PAYLOAD, RdataEncoding, RecordType, Transport, WireMode};
 use escape_proto::mux::REPLY_GENERAL_FAILURE;
+use escape_proto::name::NameEncoding;
 use escape_proto::raw::SEG_SIZE as RAW_SEG_SIZE;
 use escape_proto::reliable::CHANNEL_MUX;
 use tokio::sync::mpsc;
@@ -42,9 +43,32 @@ struct Args {
     #[arg(
         long,
         default_value = "auto",
-        help = "auto|fallback|txt1232|txt4096|null1232|null4096|tcp|direct"
+        help = "auto|fallback|txt1232|txt4096|null1232|null4096|private1232|private4096|tcp|direct"
     )]
     mode: String,
+    #[arg(
+        long,
+        default_value_t = 255,
+        help = "maximum DNS name length for tunnel queries (100-255)"
+    )]
+    max_hostname: u16,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "cap UDP response/fragment size in bytes (0 = negotiated, otherwise 512-1232)"
+    )]
+    max_fragment: u16,
+    #[arg(
+        long,
+        default_value_t = 4,
+        help = "seconds between keepalive queries when idle"
+    )]
+    idle_ping_secs: u64,
+    #[arg(
+        long,
+        help = "keep polling continuously instead of using idle keepalives"
+    )]
+    no_lazy: bool,
     #[arg(
         long,
         help = "force direct authoritative routing; auto-detected in auto mode"
@@ -107,10 +131,28 @@ fn parse_mode(name: &str) -> (WireMode, bool) {
         "txt4096" => (WireMode::udp_txt(4096), false),
         "null1232" => (WireMode::udp_null(1232), false),
         "null4096" => (WireMode::udp_null(4096), false),
+        "private1232" => (
+            WireMode::udp_null(1232).with_record(RecordType::Private),
+            false,
+        ),
+        "private4096" => (
+            WireMode::udp_null(4096).with_record(RecordType::Private),
+            false,
+        ),
         "tcp" => (WireMode::tcp(), true),
         "direct" => (WireMode::direct_tcp(), true),
         _ => (WireMode::fallback(), false),
     }
+}
+
+fn apply_mode_limits(mut mode: WireMode, max_hostname: u16, max_fragment: u16) -> WireMode {
+    mode.max_wire_name = max_hostname.clamp(100, 255);
+    if max_fragment > 0 && mode.transport == Transport::Udp {
+        let fragment = max_fragment.clamp(512, MAX_UDP_PAYLOAD);
+        mode.udp_payload = mode.udp_payload.min(fragment);
+        mode.max_segment = mode.max_segment.min(fragment);
+    }
+    mode
 }
 
 struct Bucket {
@@ -252,7 +294,7 @@ impl LinkHealth {
 }
 
 fn mode_for_path(kind: PathKind, caps: Option<escape_proto::Caps>) -> WireMode {
-    match kind {
+    let mut mode = match kind {
         PathKind::Raw => WireMode::fallback(),
         PathKind::DirectUdp | PathKind::ResolverUdp => caps
             .map(|c| choose_mode(&c, false))
@@ -263,7 +305,11 @@ fn mode_for_path(kind: PathKind, caps: Option<escape_proto::Caps>) -> WireMode {
         PathKind::ResolverTcp => caps
             .map(|c| tcp_mode_from_caps(&c))
             .unwrap_or_else(WireMode::tcp),
+    };
+    if matches!(kind, PathKind::ResolverUdp | PathKind::ResolverTcp) {
+        mode.upstream = NameEncoding::Base32;
     }
+    mode
 }
 
 /// Switches mode mid-run; a tunnel that already carried traffic restarts under
@@ -390,7 +436,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             discover::select_path(&domain, resolver, server_override, session, !args.no_raw).await;
         info!("selected path: {}", selected.describe());
         let kind = selected.kind;
-        let mode = mode_for_path(kind, selected.caps);
+        let mode = apply_mode_limits(
+            mode_for_path(kind, selected.caps),
+            args.max_hostname,
+            args.max_fragment,
+        );
         if kind.is_raw() {
             endpoint.set_raw_mode(RAW_SEG_SIZE);
             let link = RawUdp::connect(selected.target, session).await?;
@@ -406,6 +456,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         let (mode, use_tcp) = parse_mode(&args.mode);
+        let mode = apply_mode_limits(mode, args.max_hostname, args.max_fragment);
         let target: SocketAddr = match server_override {
             Some(s) => s,
             None if args.direct || args.mode == "direct" => {
@@ -538,6 +589,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_adapt = Instant::now();
     let mut last_retx = endpoint.tunnel.tx.retransmits;
     let mut last_sent = endpoint.tunnel.tx.segments_sent;
+    let idle_interval = Duration::from_secs(args.idle_ping_secs.max(1));
+    let lazy_client = !args.no_lazy;
+    let mut next_idle_ping = Duration::ZERO;
     let mut mux = ClientMux::new();
     let mut stream_events: HashMap<u32, mpsc::UnboundedSender<StreamEvent>> = HashMap::new();
     let mut health = LinkHealth::new();
@@ -648,7 +702,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     if let Some(caps) = event.caps {
                                         if endpoint.auto_mode && mux.is_empty() {
-                                            let chosen = mode_for_path(path_kind, Some(caps));
+                                            let chosen = apply_mode_limits(
+                                                mode_for_path(path_kind, Some(caps)),
+                                                args.max_hostname,
+                                                args.max_fragment,
+                                            );
                                             let code = mode_code_for(chosen.downstream);
                                             info!("caps: chosen mode {}", chosen.describe());
                                             if chosen != endpoint.mode {
@@ -660,6 +718,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 Err(e) => warn!("response decode: {e}"),
+                            }
+                            if lazy_client && !link.is_tcp() {
+                                next_idle_ping = start.elapsed() + idle_interval;
                             }
                         }
                     }
@@ -698,9 +759,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         } else {
             outstanding.retain(|_, t| t.elapsed() < Duration::from_secs(5));
-            let max_q = bucket.take(args.window.saturating_sub(outstanding.len()));
+            let now_s = now.as_secs_f64();
+            let idle_path = lazy_client
+                && !link.is_tcp()
+                && !matches!(
+                    endpoint.mode.downstream,
+                    RdataEncoding::TxtBase32 | RdataEncoding::TxtBase64
+                );
+            let caps_due = endpoint.auto_mode && now_s >= endpoint.next_caps_probe;
+            let wants_window = !idle_path || endpoint.tunnel.tx.queued() > 0 || caps_due;
+            let active =
+                wants_window || endpoint.tunnel.tx.has_pending() || endpoint.tunnel.ack_pending();
+            let idle_due = idle_path && now >= next_idle_ping;
+            let limit = if wants_window {
+                args.window.saturating_sub(outstanding.len())
+            } else if active || idle_due {
+                1
+            } else {
+                0
+            };
+            let max_q = bucket.take(limit);
             if max_q > 0 {
-                let queries = endpoint.client_poll(now.as_secs_f64(), max_q);
+                let queries = endpoint.client_poll(now_s, max_q);
                 for q in queries {
                     if let Err(e) = link.send_dns(&q.wire).await {
                         if link.is_tcp() {
@@ -711,6 +791,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                     outstanding.insert(q.id, Instant::now());
+                }
+                if idle_path {
+                    next_idle_ping = now + idle_interval;
                 }
             }
         }
