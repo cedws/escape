@@ -115,8 +115,8 @@ docker run -d -p 53:53/udp -p 53:53/tcp ghcr.io/cedws/escape \
 
 ## Fly.io
 
-`fly.toml` runs `escd` as a SOCKS5 exit. Change `app`, the `--domain` value,
-`--public-ip` and `--ns-name` in it first, then:
+`fly.example.toml` shows the configuration for running `escd` as a SOCKS5
+exit. Copy it to `fly.toml` (ignored by git), replace the placeholders, then:
 
 ```sh
 fly apps create <app>

@@ -1,0 +1,52 @@
+# escd as a SOCKS5 exit over DNS. Copy this to fly.toml and fill in the
+# placeholders. See "Fly.io" in the README.
+app = "escape-example"
+primary_region = "nrt"
+
+# The dedicated IPv4 is anycast. After the first deploy, clone this machine
+# into more regions; Fly routes each client to the nearest healthy one:
+#   fly machine clone <machine-id> --region lhr --name lhr-1 -a escape-example
+# Every machine runs this same config and shares the anycast address.
+
+[deploy]
+  strategy = "rolling"
+  max_unavailable = 1
+
+[build]
+  dockerfile = "Dockerfile"
+
+# Non-root can't bind port 53 in a Fly VM.
+[build.args]
+  RUNTIME_USER = "0"
+
+# Arguments to the image's escd entrypoint. The key comes from the ESCD_KEY
+# secret. The domain is the subdomain delegated to this app.
+[processes]
+  app = "--domain t.example.com --no-tun --listen 0.0.0.0:53 --udp-listen fly-global-services:53 --public-ip 203.0.113.10 --ns-name tns.example.com"
+
+# Both services are exposed on the app's global anycast IPv4. UDP needs a
+# dedicated IPv4 address, and the internal and external ports must match.
+# Neither service stops when idle: sessions live in memory.
+[[services]]
+  processes = ["app"]
+  protocol = "udp"
+  internal_port = 53
+  auto_stop_machines = "off"
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 53
+
+[[services]]
+  processes = ["app"]
+  protocol = "tcp"
+  internal_port = 53
+  auto_stop_machines = "off"
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 53
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
