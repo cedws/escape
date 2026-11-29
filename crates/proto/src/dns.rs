@@ -16,7 +16,6 @@ pub const TYPE_HTTPS: u16 = 65;
 pub const TYPE_PRIVATE: u16 = 65399;
 
 pub const CLASS_IN: u16 = 1;
-
 pub const FLAG_QR: u16 = 0x8000;
 pub const FLAG_AA: u16 = 0x0400;
 pub const FLAG_TC: u16 = 0x0200;
@@ -186,6 +185,15 @@ impl Name {
             .iter()
             .zip(&suffix.labels)
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+
+    pub fn eq_ignore_ascii_case(&self, other: &Name) -> bool {
+        self.labels.len() == other.labels.len()
+            && self
+                .labels
+                .iter()
+                .zip(&other.labels)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
     }
 
     pub fn strip_suffix(&self, suffix: &Name) -> Option<Vec<Vec<u8>>> {
@@ -495,6 +503,26 @@ pub fn encode_response(
     authoritative: bool,
     rcode: u16,
 ) -> Vec<u8> {
+    encode_response_full(
+        id,
+        questions,
+        answers,
+        Vec::new(),
+        edns,
+        authoritative,
+        rcode,
+    )
+}
+
+pub fn encode_response_full(
+    id: u16,
+    questions: &[Question],
+    answers: Vec<Record>,
+    authority: Vec<Record>,
+    edns: Option<&Edns>,
+    authoritative: bool,
+    rcode: u16,
+) -> Vec<u8> {
     let mut additional = Vec::new();
     if let Some(edns) = edns {
         additional.push(edns.to_record());
@@ -504,7 +532,7 @@ pub fn encode_response(
         flags: FLAG_QR | if authoritative { FLAG_AA } else { 0 } | FLAG_RD | (rcode & 0x000F),
         questions: questions.to_vec(),
         answers,
-        authority: Vec::new(),
+        authority,
         additional,
     };
     msg.encode()
