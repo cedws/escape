@@ -7,7 +7,7 @@ use escape_proto::frame::{
     CAP_CASE_OK, CAP_EDNS_SEEN, CAP_MULTIQ_SEEN, CAP_OPT_FORWARDED, CAP_RAW_NAME_OK, CAP_TCP, Caps,
     FRAME_HEADER_LEN, FrameKind, decode_frame,
 };
-use escape_proto::mode::{RecordType, Transport, WireMode};
+use escape_proto::mode::{MAX_UDP_PAYLOAD, RdataEncoding, RecordType, Transport, WireMode};
 use escape_proto::name::{MODE_CODE_AUTO, MODE_CODE_PROBE, NameEncoding, session_label_code};
 use escape_proto::reliable::{CHANNEL_AUTH, CHANNEL_MUX, CHANNEL_TUN};
 use escape_proto::wire::{DecodedQuery, OPT_FRAME_CODE, WireCodec, WireError, caps_frame};
@@ -76,6 +76,16 @@ pub struct ServerReply {
     pub packets: Vec<Vec<u8>>,
     pub mux: Vec<Vec<u8>>,
     pub frames_sent: usize,
+    pub deferred: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerQuery {
+    pub dq: DecodedQuery,
+    pub caps: Option<Caps>,
+    pub packets: Vec<Vec<u8>>,
+    pub mux: Vec<Vec<u8>>,
+    pub transport: Transport,
 }
 
 pub struct Endpoint {
@@ -449,30 +459,22 @@ impl Endpoint {
         })
     }
 
-    pub fn server_on_query(
+    pub fn server_process(
         &mut self,
         wire: &[u8],
         now: f64,
         transport: Transport,
-    ) -> Result<ServerReply, CoreError> {
+    ) -> Result<ServerQuery, CoreError> {
         let msg = Message::parse(wire)?;
         let dq = self.codec.decode_query(&msg)?;
         if let Some(req) = dq.caps {
             let caps = self.build_caps(&dq, req.nonce, transport);
-            let fallback = WireCodec::new(
-                self.domain.clone(),
-                WireMode::fallback(),
-                dq.session_label.clone(),
-            );
-            let frame = caps_frame(&caps);
-            let rwire = fallback.encode_response(&dq, &[frame])?;
-            return Ok(ServerReply {
-                wire: rwire,
-                session: dq.session,
+            return Ok(ServerQuery {
+                dq,
                 caps: Some(caps),
                 packets: Vec::new(),
                 mux: Vec::new(),
-                frames_sent: 1,
+                transport,
             });
         }
 
@@ -486,18 +488,73 @@ impl Endpoint {
             self.tunnel.on_frame(frame, now);
         }
         let records = self.drain_records();
+        Ok(ServerQuery {
+            dq,
+            caps: None,
+            packets: records.packets,
+            mux: records.mux,
+            transport,
+        })
+    }
 
-        let frames = self.pack_response(&dq, now);
+    pub fn server_respond(
+        &mut self,
+        query: &ServerQuery,
+        now: f64,
+    ) -> Result<ServerReply, CoreError> {
+        let dq = &query.dq;
+        if let Some(caps) = query.caps {
+            let fallback = WireCodec::new(
+                self.domain.clone(),
+                WireMode::fallback(),
+                dq.session_label.clone(),
+            );
+            let frame = caps_frame(&caps);
+            let rwire = fallback.encode_response(dq, &[frame])?;
+            return Ok(ServerReply {
+                wire: rwire,
+                session: dq.session,
+                caps: Some(caps),
+                packets: Vec::new(),
+                mux: Vec::new(),
+                frames_sent: 1,
+                deferred: false,
+            });
+        }
+
+        let holdable = !matches!(
+            self.mode.downstream,
+            RdataEncoding::TxtBase32 | RdataEncoding::TxtBase64
+        );
+        let deferred = query.transport == Transport::Udp
+            && !self.tunnel.tx.has_pending()
+            && !self.tunnel.ack_pending()
+            && holdable;
+        let frames = self.pack_response(dq, now);
         let codec = WireCodec::new(self.domain.clone(), self.mode, dq.session_label.clone());
-        let rwire = codec.encode_response(&dq, &frames)?;
+        let rwire = codec.encode_response(dq, &frames)?;
         Ok(ServerReply {
             wire: rwire,
             session: dq.session,
             caps: None,
-            packets: records.packets,
-            mux: records.mux,
+            packets: Vec::new(),
+            mux: Vec::new(),
             frames_sent: frames.len(),
+            deferred,
         })
+    }
+
+    pub fn server_on_query(
+        &mut self,
+        wire: &[u8],
+        now: f64,
+        transport: Transport,
+    ) -> Result<ServerReply, CoreError> {
+        let query = self.server_process(wire, now, transport)?;
+        let mut reply = self.server_respond(&query, now)?;
+        reply.packets = query.packets;
+        reply.mux = query.mux;
+        Ok(reply)
     }
 
     fn update_mode_from_query(
@@ -515,7 +572,10 @@ impl Endpoint {
         self.mode.record = record;
         self.mode.upstream = dq.upstream;
         self.mode.edns = dq.edns_payload.is_some();
-        self.mode.udp_payload = dq.edns_payload.unwrap_or(512);
+        self.mode.udp_payload = match transport {
+            Transport::Udp => dq.edns_payload.unwrap_or(512).clamp(512, MAX_UDP_PAYLOAD),
+            Transport::Tcp => dq.edns_payload.unwrap_or(u16::MAX),
+        };
         self.mode.multi_question = dq.questions.len().max(1) as u8;
         let opt_frames = dq
             .opt_options
@@ -627,7 +687,7 @@ impl Endpoint {
             flags,
             multi_question: dq.questions.len().max(1) as u8,
             observed_record: observed_record(dq.qtype),
-            edns_payload: dq.edns_payload.unwrap_or(512),
+            edns_payload: dq.edns_payload.unwrap_or(512).clamp(512, MAX_UDP_PAYLOAD),
             upstream_cap: up_cap,
             downstream_cap: down_cap,
             nonce,
@@ -771,6 +831,39 @@ mod tests {
         c.auto_mode = false;
         c.next_caps_probe = f64::INFINITY;
         c
+    }
+
+    #[test]
+    fn udp_ping_is_deferred_until_data_arrives() {
+        let mode = WireMode::udp_txt(1232);
+        let mut server = Endpoint::server(domain(), [1, 2, 3, 4], mode).unwrap();
+        server.auto_mode = false;
+        server.next_caps_probe = f64::INFINITY;
+        let codec = WireCodec::new(
+            domain(),
+            mode,
+            escape_proto::name::session_label(&[1, 2, 3, 4]),
+        );
+        let ping = escape_proto::frame::Frame {
+            kind: FrameKind::Ping,
+            flags: 0,
+            seq: 0,
+            ack: 0,
+            sack: 0,
+            window: 128,
+            ack_delay: 0,
+            payload: &[],
+        }
+        .encode();
+        let query = codec.encode_query(1, &[ping], true).unwrap();
+
+        let reply = server.server_on_query(&query, 0.0, Transport::Udp).unwrap();
+        assert!(reply.deferred);
+
+        server.queue_packet(b"hello").unwrap();
+        let reply = server.server_on_query(&query, 0.1, Transport::Udp).unwrap();
+        assert!(!reply.deferred);
+        assert!(reply.frames_sent >= 1);
     }
 
     #[test]

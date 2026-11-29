@@ -621,6 +621,10 @@ impl Tunnel {
         self.ack_pending || now >= self.last_ack_sent + 0.01
     }
 
+    pub fn ack_pending(&self) -> bool {
+        self.ack_pending
+    }
+
     pub fn timeout_deadline(&self) -> Option<f64> {
         self.tx.timeout_deadline()
     }

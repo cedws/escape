@@ -3,7 +3,7 @@ use std::collections::BinaryHeap;
 
 use escape_core::{Endpoint, mode_code_for};
 use escape_proto::dns::Name;
-use escape_proto::mode::{RecordType, Transport, WireMode};
+use escape_proto::mode::{MAX_UDP_PAYLOAD, RecordType, Transport, WireMode};
 use escape_proto::name::NameEncoding;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -154,7 +154,10 @@ pub fn mode_supported(mode: &WireMode, cfg: &SimConfig) -> Result<(), String> {
 fn effective_mode(mode: &WireMode, cfg: &SimConfig) -> WireMode {
     let mut m = *mode;
     if m.transport == Transport::Udp && m.edns {
-        m.udp_payload = m.udp_payload.min(cfg.max_udp_payload).max(512);
+        m.udp_payload = m
+            .udp_payload
+            .min(cfg.max_udp_payload)
+            .clamp(512, MAX_UDP_PAYLOAD);
     }
     m
 }
@@ -520,8 +523,8 @@ mod tests {
             ..Default::default()
         };
         let cases = default_cases();
-        let small = run(&cases[2], &cfg).unwrap();
-        let big = run(&cases[4], &cfg).unwrap();
+        let small = run(&cases[1], &cfg).unwrap();
+        let big = run(&cases[3], &cfg).unwrap();
         assert!(
             big.down_mbps > small.down_mbps * 2.0,
             "{} vs {}",

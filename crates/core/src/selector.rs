@@ -1,7 +1,7 @@
 use escape_proto::frame::{
     CAP_CASE_OK, CAP_EDNS_SEEN, CAP_MULTIQ_SEEN, CAP_OPT_FORWARDED, CAP_RAW_NAME_OK, Caps,
 };
-use escape_proto::mode::{RdataEncoding, RecordType, WireMode};
+use escape_proto::mode::{MAX_UDP_PAYLOAD, RdataEncoding, RecordType, WireMode};
 use escape_proto::name::{
     MODE_CODE_TXT_BASE32, MODE_CODE_TXT_BASE64, MODE_CODE_TXT_RAW, NameEncoding,
 };
@@ -29,7 +29,7 @@ pub fn choose_mode(caps: &Caps, direct_tcp: bool) -> WireMode {
 
     let use_edns = caps.has(CAP_EDNS_SEEN) && caps.edns_payload >= 512;
     let payload = if use_edns {
-        caps.edns_payload.clamp(512, 4096)
+        caps.edns_payload.clamp(512, MAX_UDP_PAYLOAD)
     } else {
         512
     };
@@ -161,7 +161,7 @@ mod tests {
     fn chooses_null_with_edns() {
         let m = choose_mode(&caps(), false);
         assert_eq!(m.record, RecordType::Null);
-        assert_eq!(m.udp_payload, 4096);
+        assert_eq!(m.udp_payload, MAX_UDP_PAYLOAD);
         assert_eq!(m.upstream, NameEncoding::Base64Url);
         assert_eq!(m.multi_question, 2);
         assert!(m.opt_options);

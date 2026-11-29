@@ -1,6 +1,8 @@
 use crate::dns::{Name, TYPE_CNAME, TYPE_MX, TYPE_NULL, TYPE_PRIVATE, TYPE_SRV, TYPE_TXT};
 use crate::name::{NameEncoding, QnameCodec};
 
+pub const MAX_UDP_PAYLOAD: u16 = 1232;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     Udp,
@@ -184,7 +186,7 @@ impl WireMode {
             transport: Transport::Udp,
             record: RecordType::Null,
             downstream: RdataEncoding::Raw,
-            upstream: NameEncoding::Base64Url,
+            upstream: NameEncoding::Base32,
             edns: true,
             udp_payload,
             multi_question: 1,
@@ -202,7 +204,7 @@ impl WireMode {
             transport: Transport::Tcp,
             record: RecordType::Txt,
             downstream: RdataEncoding::TxtRaw,
-            upstream: NameEncoding::Base64Url,
+            upstream: NameEncoding::Base32,
             edns: true,
             udp_payload: 65535,
             multi_question: 1,
