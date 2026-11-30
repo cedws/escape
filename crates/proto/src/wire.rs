@@ -143,13 +143,38 @@ impl WireCodec {
 
         let mut frames = Vec::new();
         let mut used = None;
-        let mut order: Vec<NameEncoding> = vec![self.mode.upstream];
-        for enc in NameEncoding::ALL {
-            if !order.contains(&enc) {
-                order.push(enc);
-            }
-        }
         for q in &msg.questions {
+            let mut order = Vec::with_capacity(3);
+            let q_prefix = q.name.strip_suffix(&self.domain);
+            let data_bytes = q_prefix.as_deref().and_then(|p| p.get(1..));
+            let has_high = data_bytes
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|&b| b >= 0x80);
+            let has_non_b32 = data_bytes.into_iter().flatten().flatten().any(|&b| {
+                let lc = b.to_ascii_lowercase();
+                !matches!(lc, b'a'..=b'z' | b'2'..=b'7')
+            });
+            let mut push_enc = |enc: NameEncoding| {
+                if !order.contains(&enc) {
+                    order.push(enc);
+                }
+            };
+            if has_high {
+                push_enc(NameEncoding::Base128);
+            } else if has_non_b32 {
+                if self.mode.upstream != NameEncoding::Base32 {
+                    push_enc(self.mode.upstream);
+                }
+                push_enc(NameEncoding::Base64Url);
+                push_enc(NameEncoding::Base128);
+            } else {
+                push_enc(self.mode.upstream);
+                for enc in NameEncoding::ALL {
+                    push_enc(enc);
+                }
+            }
             let mut found = false;
             for enc in &order {
                 let codec = self.codec(*enc);
@@ -166,14 +191,14 @@ impl WireCodec {
                     }
                 }
             }
-            if !found && !msg.questions.is_empty() {
+            if !found {
                 return Err(WireError::NoFrame);
             }
         }
 
         let opt_options = msg.opt_options()?;
         for opt in &opt_options {
-            if opt.code == OPT_FRAME_CODE {
+            if opt.code == OPT_FRAME_CODE && decode_frame(&opt.data).is_ok() {
                 frames.push(opt.data.clone());
             }
         }
@@ -260,20 +285,22 @@ impl WireCodec {
     }
 
     fn encode_rdata(&self, frame: &[u8]) -> Result<(u16, Vec<u8>), WireError> {
-        match self.mode.record {
-            RecordType::Null | RecordType::Private => {
-                Ok((self.mode.record.qtype(), frame.to_vec()))
-            }
+        let (rtype, rdata) = match self.mode.record {
+            RecordType::Null | RecordType::Private => (self.mode.record.qtype(), frame.to_vec()),
             RecordType::Txt => {
                 let rdata = match self.mode.downstream {
                     RdataEncoding::Raw | RdataEncoding::TxtRaw => txt_rdata(frame),
                     RdataEncoding::TxtBase64 => txt_rdata(&NameEncoding::Base64Url.encode(frame)),
                     RdataEncoding::TxtBase32 => txt_rdata(&NameEncoding::Base32.encode(frame)),
                 };
-                Ok((crate::dns::TYPE_TXT, rdata))
+                (crate::dns::TYPE_TXT, rdata)
             }
-            _ => Err(WireError::UnsupportedRecord),
+            _ => return Err(WireError::UnsupportedRecord),
+        };
+        if rdata.len() > u16::MAX as usize {
+            return Err(WireError::ResponseTooLong);
         }
+        Ok((rtype, rdata))
     }
 
     pub fn decode_response(&self, msg: &Message) -> Result<DecodedResponse, WireError> {
@@ -334,7 +361,7 @@ impl WireCodec {
 
         let opt_options = msg.opt_options()?;
         for opt in &opt_options {
-            if opt.code == OPT_FRAME_CODE {
+            if opt.code == OPT_FRAME_CODE && decode_frame(&opt.data).is_ok() {
                 frames.push(opt.data.clone());
             }
         }

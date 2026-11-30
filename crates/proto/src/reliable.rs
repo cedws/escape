@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::crypto::{self, Key};
@@ -12,6 +13,10 @@ pub const RECORD_HEADER_LEN: usize = 3;
 
 fn seq_lt(a: u16, b: u16) -> bool {
     (b.wrapping_sub(a) as i16) > 0
+}
+
+fn seq_cmp(a: u16, b: u16) -> Ordering {
+    (a.wrapping_sub(b) as i16).cmp(&0)
 }
 
 fn seq_diff(a: u16, b: u16) -> u16 {
@@ -100,9 +105,19 @@ impl Sender {
         !self.queue.is_empty() || !self.inflight.is_empty()
     }
 
-    /// If nothing has been transmitted yet, removes and returns every queued
-    /// byte in order. The result starts at the beginning of the stream, so it
-    /// can be pushed into a fresh sender without breaking record framing.
+    pub fn has_retransmit_ready(&self, now: f64) -> bool {
+        self.inflight
+            .values()
+            .any(|i| now >= i.sent_at + self.rto || i.hole_reports >= 3)
+    }
+
+    pub fn has_work(&self, now: f64) -> bool {
+        self.has_retransmit_ready(now)
+            || (!self.queue.is_empty()
+                && (self.inflight.len() as f64) < self.cwnd
+                && self.inflight.len() < self.peer_window as usize)
+    }
+
     pub fn take_unsent(&mut self) -> Option<Vec<u8>> {
         if self.segments_sent > 0 || !self.inflight.is_empty() {
             return None;
@@ -135,31 +150,52 @@ impl Sender {
             .min_by(f64::total_cmp)
     }
 
+    fn oldest_inflight(&self) -> Option<u16> {
+        self.inflight.keys().copied().min_by(|&a, &b| seq_cmp(a, b))
+    }
+
     pub fn poll_transmit(&mut self, now: f64, max: usize) -> Vec<OutSegment> {
+        self.poll_transmit_budget(now, max, |_| true)
+    }
+
+    pub fn poll_transmit_budget(
+        &mut self,
+        now: f64,
+        max: usize,
+        mut allow: impl FnMut(usize) -> bool,
+    ) -> Vec<OutSegment> {
         if max == 0 {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(max);
         let mut retransmitted = Vec::new();
 
-        let timed_out: Vec<u16> = self
+        let mut timed_out: Vec<u16> = self
             .inflight
             .iter()
             .filter(|(_, i)| now >= i.sent_at + self.rto)
             .map(|(&s, _)| s)
             .collect();
+        timed_out.sort_by(|&a, &b| seq_cmp(a, b));
         if !timed_out.is_empty() {
-            self.ssthresh = (self.cwnd / 2.0).max(1.0);
-            self.cwnd = 1.0;
-            self.in_recovery = true;
-            self.recovery_point = self.next_seq;
-            self.rto = (self.rto * 2.0).min(8.0);
-            self.timeouts += 1;
+            let mut sent_any = false;
             for s in timed_out {
                 if out.len() >= max {
                     break;
                 }
                 if let Some(inf) = self.inflight.get_mut(&s) {
+                    if !allow(inf.data.len()) {
+                        break;
+                    }
+                    if !sent_any {
+                        self.ssthresh = (self.cwnd / 2.0).max(1.0);
+                        self.cwnd = 1.0;
+                        self.in_recovery = true;
+                        self.recovery_point = self.next_seq;
+                        self.rto = (self.rto * 2.0).min(8.0);
+                        self.timeouts += 1;
+                        sent_any = true;
+                    }
                     inf.sent_at = now;
                     inf.retries += 1;
                     inf.hole_reports = 0;
@@ -175,26 +211,32 @@ impl Sender {
         }
 
         if out.len() < max {
-            let mut fast = Vec::new();
-            for (&s, inf) in &self.inflight {
-                if inf.hole_reports >= 3 && !retransmitted.contains(&s) {
-                    fast.push(s);
-                }
-            }
-            if !fast.is_empty() {
-                if !self.in_recovery {
-                    self.ssthresh = (self.cwnd / 2.0).max(1.0);
-                    self.cwnd = self.ssthresh;
-                    self.in_recovery = true;
-                    self.recovery_point = self.next_seq;
-                }
-                self.fast_retx += 1;
-            }
+            let mut fast: Vec<u16> = self
+                .inflight
+                .iter()
+                .filter(|(s, inf)| inf.hole_reports >= 3 && !retransmitted.contains(s))
+                .map(|(&s, _)| s)
+                .collect();
+            fast.sort_by(|&a, &b| seq_cmp(a, b));
+            let mut sent_any = false;
             for s in fast {
                 if out.len() >= max {
                     break;
                 }
                 if let Some(inf) = self.inflight.get_mut(&s) {
+                    if !allow(inf.data.len()) {
+                        break;
+                    }
+                    if !sent_any {
+                        if !self.in_recovery {
+                            self.ssthresh = (self.cwnd / 2.0).max(1.0);
+                            self.cwnd = self.ssthresh;
+                            self.in_recovery = true;
+                            self.recovery_point = self.next_seq;
+                        }
+                        self.fast_retx += 1;
+                        sent_any = true;
+                    }
                     inf.sent_at = now;
                     inf.retries += 1;
                     inf.hole_reports = 0;
@@ -213,6 +255,12 @@ impl Sender {
             && (self.inflight.len() as f64) < self.cwnd
             && self.inflight.len() < self.peer_window as usize
         {
+            let Some((_, front)) = self.queue.front() else {
+                break;
+            };
+            if !allow(front.len()) {
+                break;
+            }
             let Some((seq, data)) = self.queue.pop_front() else {
                 break;
             };
@@ -235,13 +283,9 @@ impl Sender {
         out
     }
 
-    /// Processes an acknowledgement. `ack_delay` is how long, in seconds, the
-    /// peer held it after receiving the newest segment it covers.
     pub fn on_ack(&mut self, ack: u16, sack: u64, peer_window: u16, ack_delay: f64, now: f64) {
         self.peer_window = peer_window.clamp(1, MAX_WINDOW as u16);
         let mut acked = 0usize;
-        // Send time of the newest first transmission this ack covers; the
-        // peer's reported delay is measured from its arrival.
         let mut newest_sent: Option<f64> = None;
         let mut sample = |inf: &Inflight| {
             if inf.retries == 0 {
@@ -274,8 +318,6 @@ impl Sender {
         }
 
         if let Some(sent_at) = newest_sent {
-            // Time the peer spent holding the ack (for example a DNS client
-            // that sent no query for a while) is not path delay.
             let rtt = now - sent_at - ack_delay.max(0.0);
             self.update_rtt(rtt.max(0.001));
         }
@@ -293,7 +335,7 @@ impl Sender {
             }
         }
 
-        if let Some((&low, low_inf)) = self.inflight.iter().next() {
+        if let Some(low) = self.oldest_inflight() {
             let mut later = false;
             for i in 0..64u16 {
                 if sack & (1u64 << i) == 0 {
@@ -305,11 +347,11 @@ impl Sender {
                     break;
                 }
             }
-            let old_enough = match self.srtt {
-                Some(srtt) => now >= low_inf.sent_at + srtt.max(0.01),
-                None => now >= low_inf.sent_at + self.rto,
-            };
             if let Some(inf) = self.inflight.get_mut(&low) {
+                let old_enough = match self.srtt {
+                    Some(srtt) => now >= inf.sent_at + srtt.max(0.01),
+                    None => now >= inf.sent_at + self.rto,
+                };
                 if later && old_enough {
                     inf.hole_reports = inf.hole_reports.saturating_add(1);
                 } else if !later {
@@ -416,16 +458,29 @@ pub enum TunnelError {
     Encrypt,
 }
 
+fn record_aad(channel: u8, seq: u64) -> [u8; 9] {
+    let mut aad = [0u8; 9];
+    aad[0] = channel;
+    aad[1..].copy_from_slice(&seq.to_be_bytes());
+    aad
+}
+
 #[derive(Debug)]
 pub struct Tunnel {
     pub tx: Sender,
     pub rx: Receiver,
     rx_buf: Vec<u8>,
+    rx_pos: usize,
     ack_pending: bool,
     last_ack_sent: f64,
-    /// When a data segment last advanced what we acknowledge.
     last_rx_new_at: f64,
-    key: Option<Key>,
+    master_key: Option<Key>,
+    tx_key: Option<Key>,
+    rx_key: Option<Key>,
+    tx_seq: u64,
+    rx_seq: u64,
+    auth_aad_tx: Vec<u8>,
+    auth_aad_rx: Vec<u8>,
     pub packets_delivered: u64,
     pub bytes_delivered: u64,
     pub decrypt_failures: u64,
@@ -437,45 +492,110 @@ impl Tunnel {
             tx: Sender::new(seg_size, max_cwnd),
             rx: Receiver::new(MAX_WINDOW),
             rx_buf: Vec::new(),
+            rx_pos: 0,
             ack_pending: false,
             last_ack_sent: f64::NEG_INFINITY,
             last_rx_new_at: f64::NEG_INFINITY,
-            key: None,
+            master_key: None,
+            tx_key: None,
+            rx_key: None,
+            tx_seq: 0,
+            rx_seq: 0,
+            auth_aad_tx: vec![CHANNEL_AUTH],
+            auth_aad_rx: vec![CHANNEL_AUTH],
             packets_delivered: 0,
             bytes_delivered: 0,
             decrypt_failures: 0,
         }
     }
 
+    pub fn set_auth_context(&mut self, session: [u8; 4], is_client: bool) {
+        self.auth_aad_tx = vec![
+            CHANNEL_AUTH,
+            u8::from(!is_client),
+            session[0],
+            session[1],
+            session[2],
+            session[3],
+        ];
+        self.auth_aad_rx = vec![
+            CHANNEL_AUTH,
+            u8::from(is_client),
+            session[0],
+            session[1],
+            session[2],
+            session[3],
+        ];
+    }
+
     pub fn set_key(&mut self, key: Option<Key>) {
-        self.key = key;
+        self.tx_key = key.clone();
+        self.rx_key = key.clone();
+        self.master_key = key;
+        self.tx_seq = 0;
+        self.rx_seq = 0;
+    }
+
+    pub fn set_master_key(&mut self, key: Option<Key>) {
+        self.master_key = key;
+        self.tx_key = None;
+        self.rx_key = None;
+        self.tx_seq = 0;
+        self.rx_seq = 0;
+    }
+
+    pub fn set_session_keys(&mut self, tx: Key, rx: Key) {
+        self.tx_key = Some(tx);
+        self.rx_key = Some(rx);
+        self.tx_seq = 0;
+        self.rx_seq = 0;
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.key.is_some()
+        self.master_key.is_some()
+    }
+
+    fn rx_remaining(&self) -> &[u8] {
+        &self.rx_buf[self.rx_pos..]
+    }
+
+    fn advance_rx(&mut self, n: usize) {
+        self.rx_pos += n;
+        if self.rx_pos >= self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_pos = 0;
+        } else if self.rx_pos >= 4096 && self.rx_pos * 2 >= self.rx_buf.len() {
+            self.rx_buf.drain(..self.rx_pos);
+            self.rx_pos = 0;
+        }
     }
 
     fn push_record(&mut self, channel: u8, body: &[u8]) -> Result<(), TunnelError> {
-        if body.len() > u16::MAX as usize {
-            return Err(TunnelError::PacketTooLarge);
-        }
+        let len = u16::try_from(body.len()).map_err(|_| TunnelError::PacketTooLarge)?;
         let mut framed = Vec::with_capacity(RECORD_HEADER_LEN + body.len());
         framed.push(channel);
-        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&len.to_be_bytes());
         framed.extend_from_slice(body);
         self.tx.push_bytes(&framed);
         Ok(())
     }
 
     pub fn queue_record(&mut self, channel: u8, payload: &[u8]) -> Result<(), TunnelError> {
-        match &self.key {
-            Some(key) => {
-                let sealed =
-                    crypto::seal(key, &[channel], payload).map_err(|_| TunnelError::Encrypt)?;
-                self.push_record(channel, &sealed)
-            }
-            None => self.push_record(channel, payload),
+        let Some(master) = &self.master_key else {
+            return self.push_record(channel, payload);
+        };
+        if channel == CHANNEL_AUTH {
+            let sealed = crypto::seal(master, &self.auth_aad_tx, payload)
+                .map_err(|_| TunnelError::Encrypt)?;
+            return self.push_record(channel, &sealed);
         }
+        let tx_key = self.tx_key.as_ref().ok_or(TunnelError::Encrypt)?;
+        let next_seq = self.tx_seq.checked_add(1).ok_or(TunnelError::Encrypt)?;
+        let aad = record_aad(channel, self.tx_seq);
+        let sealed = crypto::seal_seq(tx_key, self.tx_seq, &aad, payload)
+            .map_err(|_| TunnelError::Encrypt)?;
+        self.tx_seq = next_seq;
+        self.push_record(channel, &sealed)
     }
 
     pub fn queue_packet(&mut self, packet: &[u8]) -> Result<(), TunnelError> {
@@ -501,31 +621,50 @@ impl Tunnel {
 
     pub fn next_record(&mut self) -> Option<(u8, Vec<u8>)> {
         loop {
-            if self.rx_buf.len() < RECORD_HEADER_LEN {
+            let rem = self.rx_remaining();
+            if rem.len() < RECORD_HEADER_LEN {
                 return None;
             }
-            let channel = self.rx_buf[0];
-            let len = u16::from_be_bytes([self.rx_buf[1], self.rx_buf[2]]) as usize;
-            if self.rx_buf.len() < RECORD_HEADER_LEN + len {
+            let channel = rem[0];
+            let len = u16::from_be_bytes([rem[1], rem[2]]) as usize;
+            if rem.len() < RECORD_HEADER_LEN + len {
                 return None;
             }
-            let body = self.rx_buf[RECORD_HEADER_LEN..RECORD_HEADER_LEN + len].to_vec();
-            self.rx_buf.drain(..RECORD_HEADER_LEN + len);
-            match &self.key {
-                Some(key) => match crypto::open(key, &[channel], &body) {
+            let body = rem[RECORD_HEADER_LEN..RECORD_HEADER_LEN + len].to_vec();
+            self.advance_rx(RECORD_HEADER_LEN + len);
+            let Some(master) = &self.master_key else {
+                return Some((channel, body));
+            };
+            if channel == CHANNEL_AUTH {
+                match crypto::open(master, &self.auth_aad_rx, &body) {
                     Ok(payload) => return Some((channel, payload)),
                     Err(_) => {
                         self.decrypt_failures += 1;
                         continue;
                     }
-                },
-                None => return Some((channel, body)),
+                }
+            }
+            let Some(rx_key) = &self.rx_key else {
+                self.decrypt_failures += 1;
+                continue;
+            };
+            let aad = record_aad(channel, self.rx_seq);
+            match crypto::open_seq(rx_key, self.rx_seq, &aad, &body) {
+                Ok(payload) => {
+                    self.rx_seq = self.rx_seq.wrapping_add(1);
+                    return Some((channel, payload));
+                }
+                Err(_) => {
+                    self.decrypt_failures += 1;
+                    continue;
+                }
             }
         }
     }
 
     pub fn next_packet(&mut self) -> Option<Vec<u8>> {
-        if self.rx_buf.len() < RECORD_HEADER_LEN || self.rx_buf[0] != CHANNEL_TUN {
+        let rem = self.rx_remaining();
+        if rem.len() < RECORD_HEADER_LEN || rem[0] != CHANNEL_TUN {
             return None;
         }
         let (_, packet) = self.next_record()?;
@@ -534,7 +673,6 @@ impl Tunnel {
         Some(packet)
     }
 
-    /// Milliseconds since a data segment last advanced our ack state.
     fn ack_delay_ms(&self, now: f64) -> u16 {
         if !self.last_rx_new_at.is_finite() {
             return 0;
@@ -545,13 +683,22 @@ impl Tunnel {
     }
 
     pub fn poll_frames(&mut self, now: f64, max: usize) -> Vec<Vec<u8>> {
+        self.poll_frames_budget(now, max, |_| true)
+    }
+
+    pub fn poll_frames_budget(
+        &mut self,
+        now: f64,
+        max: usize,
+        allow: impl FnMut(usize) -> bool,
+    ) -> Vec<Vec<u8>> {
         let max = max.max(1);
         let (ack, sack) = self.rx.ack_state();
         let window = self.rx.window();
         let ack_delay = self.ack_delay_ms(now);
         let mut frames = Vec::with_capacity(max);
 
-        for seg in self.tx.poll_transmit(now, max) {
+        for seg in self.tx.poll_transmit_budget(now, max, allow) {
             let f = Frame {
                 kind: FrameKind::Data,
                 flags: 0,
@@ -596,6 +743,54 @@ impl Tunnel {
         self.ack_pending = false;
         self.last_ack_sent = now;
         frames
+    }
+
+    pub fn poll_frames_if_needed(&mut self, now: f64, max: usize) -> Vec<Vec<u8>> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let (ack, sack) = self.rx.ack_state();
+        let window = self.rx.window();
+        let ack_delay = self.ack_delay_ms(now);
+        let mut frames = Vec::with_capacity(max);
+
+        for seg in self.tx.poll_transmit(now, max) {
+            let f = Frame {
+                kind: FrameKind::Data,
+                flags: 0,
+                seq: seg.seq,
+                ack,
+                sack,
+                window,
+                ack_delay,
+                payload: &seg.data,
+            };
+            frames.push(f.encode());
+        }
+
+        if frames.is_empty() && self.ack_pending {
+            let f = Frame {
+                kind: FrameKind::Ack,
+                flags: 0,
+                seq: 0,
+                ack,
+                sack,
+                window,
+                ack_delay,
+                payload: &[],
+            };
+            frames.push(f.encode());
+        }
+
+        if !frames.is_empty() {
+            self.ack_pending = false;
+            self.last_ack_sent = now;
+        }
+        frames
+    }
+
+    pub fn has_work(&self, now: f64) -> bool {
+        self.tx.has_work(now) || self.ack_pending
     }
 
     pub fn frame_capacity(&self) -> usize {
@@ -664,6 +859,47 @@ mod tests {
     }
 
     #[test]
+    fn sender_fast_retransmit_across_u16_wraparound() {
+        let mut s = Sender::new(32, 8);
+        s.next_seq = u16::MAX - 1;
+        s.cwnd = 8.0;
+        s.srtt = Some(0.02);
+        s.push_bytes(&[0xAB; 32 * 4]);
+        let sent = s.poll_transmit(0.0, 4);
+        let seqs: Vec<u16> = sent.iter().map(|seg| seg.seq).collect();
+        assert_eq!(seqs, vec![u16::MAX - 1, u16::MAX, 0, 1]);
+
+        let ack = u16::MAX - 1;
+        let sack = (1u64 << 0) | (1u64 << 1) | (1u64 << 2);
+        for t in [0.05, 0.06, 0.07] {
+            s.on_ack(ack, sack, 128, 0.0, t);
+        }
+        let retx = s.poll_transmit(0.08, 4);
+        assert_eq!(retx.len(), 1);
+        assert_eq!(retx[0].seq, u16::MAX - 1);
+        assert!(retx[0].retransmit);
+    }
+
+    #[test]
+    fn budgeted_poll_does_not_drop_unsent_segments() {
+        let mut s = Sender::new(100, 8);
+        s.cwnd = 8.0;
+        s.push_bytes(&[7u8; 300]);
+        let mut remaining = 150usize;
+        let out = s.poll_transmit_budget(0.0, 8, |len| {
+            if len <= remaining {
+                remaining -= len;
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(out.len(), 1);
+        assert_eq!(s.inflight(), 1);
+        assert_eq!(s.queued(), 2);
+    }
+
+    #[test]
     fn tunnel_bidirectional_transfer() {
         let mut a = Tunnel::new(200, 8);
         let mut b = Tunnel::new(200, 8);
@@ -718,7 +954,6 @@ mod tests {
         let mut a = Tunnel::new(100, 8);
         let mut b = Tunnel::new(100, 8);
         a.queue_packet(b"x").unwrap();
-        // 50 ms each way; b then has nothing to say for two seconds before acking.
         deliver(&mut a, &mut b, 0.0, 0.05, 1);
         deliver(&mut b, &mut a, 2.05, 2.10, 1);
         assert_eq!(a.tx.inflight(), 0);
@@ -764,7 +999,7 @@ mod tests {
         let key = crate::crypto::derive_key("shared secret");
         let mut a = Tunnel::new(1000, 8);
         let mut b = Tunnel::new(1000, 8);
-        a.set_key(Some(key));
+        a.set_key(Some(key.clone()));
         b.set_key(Some(key));
         a.queue_record(CHANNEL_MUX, b"secret mux").unwrap();
         a.queue_packet(b"secret tun").unwrap();

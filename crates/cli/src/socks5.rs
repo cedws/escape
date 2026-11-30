@@ -2,14 +2,17 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use escape_proto::mux::{
     Address, FIN_READ, FIN_WRITE, REPLY_ADDRESS_NOT_SUPPORTED, REPLY_COMMAND_NOT_SUPPORTED,
     REPLY_SUCCESS,
 };
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 
 const SOCKS_VERSION: u8 = 5;
 const AUTH_VERSION: u8 = 1;
@@ -17,11 +20,18 @@ const AUTH_NONE: u8 = 0x00;
 const AUTH_USERPASS: u8 = 0x02;
 const AUTH_NO_ACCEPTABLE: u8 = 0xFF;
 const CMD_CONNECT: u8 = 0x01;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Default)]
 pub struct Socks5Config {
     pub user: Option<String>,
     pub pass: Option<String>,
+}
+
+impl Socks5Config {
+    pub fn auth_enabled(&self) -> bool {
+        self.user.is_some() || self.pass.is_some()
+    }
 }
 
 pub enum ClientCommand {
@@ -95,7 +105,9 @@ async fn handle_connection(
     cmd_tx: mpsc::UnboundedSender<ClientCommand>,
 ) -> io::Result<()> {
     stream.set_nodelay(true).ok();
-    let (address, port) = handshake(&mut stream, &cfg).await?;
+    let (address, port) = timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream, &cfg))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))??;
 
     let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
     cmd_tx
@@ -113,7 +125,13 @@ async fn handle_connection(
             port,
             credit,
         }) => {
-            write_reply(&mut stream, REPLY_SUCCESS, &address, port).await?;
+            if let Err(e) = write_reply(&mut stream, REPLY_SUCCESS, &address, port).await {
+                let _ = cmd_tx.send(ClientCommand::Reset {
+                    stream_id,
+                    reason: 0,
+                });
+                return Err(e);
+            }
             credit
         }
         Some(StreamEvent::OpenFailed { reply, reason }) => {
@@ -121,7 +139,14 @@ async fn handle_connection(
             tracing::debug!("socks5 open failed: {reason}");
             return Ok(());
         }
-        _ => return Ok(()),
+        Some(StreamEvent::Reset(_)) | None => return Ok(()),
+        _ => {
+            let _ = cmd_tx.send(ClientCommand::Reset {
+                stream_id,
+                reason: 0,
+            });
+            return Ok(());
+        }
     };
 
     relay(stream, stream_id, credit, cmd_tx, evt_rx).await
@@ -139,7 +164,7 @@ async fn handshake(stream: &mut TcpStream, cfg: &Socks5Config) -> io::Result<(Ad
     let mut methods = vec![0u8; hdr[1] as usize];
     stream.read_exact(&mut methods).await?;
 
-    if cfg.user.is_some() {
+    if cfg.auth_enabled() {
         if !methods.contains(&AUTH_USERPASS) {
             stream
                 .write_all(&[SOCKS_VERSION, AUTH_NO_ACCEPTABLE])
@@ -206,7 +231,8 @@ async fn authenticate(stream: &mut TcpStream, cfg: &Socks5Config) -> io::Result<
 
     let expected_user = cfg.user.as_deref().unwrap_or("").as_bytes();
     let expected_pass = cfg.pass.as_deref().unwrap_or("").as_bytes();
-    let ok = user == expected_user && pass == expected_pass;
+    let ok =
+        bool::from(user.as_slice().ct_eq(expected_user) & pass.as_slice().ct_eq(expected_pass));
     stream.write_all(&[AUTH_VERSION, u8::from(!ok)]).await?;
     if ok {
         Ok(())
@@ -266,6 +292,11 @@ async fn write_reply_simple(stream: &mut TcpStream, reply: u8) -> io::Result<()>
     write_reply(stream, reply, &Address::V4(Ipv4Addr::UNSPECIFIED), 0).await
 }
 
+enum RelayExit {
+    Clean,
+    RemoteClosed,
+}
+
 async fn relay(
     stream: TcpStream,
     stream_id: u32,
@@ -274,9 +305,19 @@ async fn relay(
     evt_rx: mpsc::UnboundedReceiver<StreamEvent>,
 ) -> io::Result<()> {
     let close_tx = cmd_tx.clone();
-    let result = relay_inner(stream, stream_id, initial_credit, cmd_tx, evt_rx).await;
-    let _ = close_tx.send(ClientCommand::Close { stream_id });
-    result
+    match relay_inner(stream, stream_id, initial_credit, cmd_tx, evt_rx).await {
+        Ok(RelayExit::Clean) | Ok(RelayExit::RemoteClosed) => {
+            let _ = close_tx.send(ClientCommand::Close { stream_id });
+            Ok(())
+        }
+        Err(e) => {
+            let _ = close_tx.send(ClientCommand::Reset {
+                stream_id,
+                reason: 0,
+            });
+            Err(e)
+        }
+    }
 }
 
 async fn relay_inner(
@@ -285,7 +326,7 @@ async fn relay_inner(
     initial_credit: u32,
     cmd_tx: mpsc::UnboundedSender<ClientCommand>,
     mut evt_rx: mpsc::UnboundedReceiver<StreamEvent>,
-) -> io::Result<()> {
+) -> io::Result<RelayExit> {
     let mut credit = initial_credit;
     let mut buf = vec![0u8; 16 * 1024];
     let mut local_read_open = true;
@@ -318,7 +359,7 @@ async fn relay_inner(
                             local_read_open = false;
                         }
                     }
-                    Some(StreamEvent::Reset(_)) | None => return Ok(()),
+                    Some(StreamEvent::Reset(_)) | None => return Ok(RelayExit::RemoteClosed),
                     Some(StreamEvent::Opened { .. })
                     | Some(StreamEvent::OpenFailed { .. }) => {}
                 }
@@ -338,13 +379,13 @@ async fn relay_inner(
                         .send(ClientCommand::Data { stream_id, data })
                         .is_err()
                     {
-                        return Ok(());
+                        return Ok(RelayExit::RemoteClosed);
                     }
                 }
             }
         }
     }
-    Ok(())
+    Ok(RelayExit::Clean)
 }
 
 pub fn parse_bind(value: &str) -> io::Result<SocketAddr> {

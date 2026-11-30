@@ -99,6 +99,9 @@ fn decode_chars(
             out.push(((acc >> nbits) & 0xFF) as u8);
         }
     }
+    if nbits >= bits || (nbits > 0 && (acc & ((1u32 << nbits) - 1)) != 0) {
+        return Err(NameError::InvalidEncoding);
+    }
     Ok(out)
 }
 
@@ -327,7 +330,13 @@ mod tests {
             Name::from_dotted("T.Example.COM").unwrap(),
             NameEncoding::Base32,
         );
-        let name = Name::from_dotted("s123.abc.t.example.com").unwrap();
+        let name = Name::from_dotted("s123.aaaa.t.example.com").unwrap();
         assert!(codec.decode(&name).is_ok());
+    }
+
+    #[test]
+    fn non_canonical_padding_rejected() {
+        assert!(NameEncoding::Base32.decode(b"abc").is_err());
+        assert!(NameEncoding::Base64Url.decode(b"A").is_err());
     }
 }

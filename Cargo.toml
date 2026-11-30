@@ -16,10 +16,20 @@ escape-core = { path = "crates/core" }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 rand = "0.9"
+subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
 
 [workspace.lints.rust]
 # Only the TUN device code needs unsafe (ioctl); it opts in with an allow.

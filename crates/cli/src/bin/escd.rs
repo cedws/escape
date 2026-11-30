@@ -12,6 +12,7 @@ use escape_proto::dns::{
     CLASS_IN, Edns, Message, Name, RCODE_NOERROR, RCODE_NXDOMAIN, Record, TYPE_A, TYPE_AAAA,
     TYPE_NS, TYPE_SOA, encode_response_full,
 };
+use escape_proto::frame::{FrameKind, decode_frame};
 use escape_proto::mode::{MAX_UDP_PAYLOAD, Transport, WireMode};
 use escape_proto::mux::{
     Address, FIN_READ, FIN_WRITE, REPLY_CONNECTION_REFUSED, REPLY_GENERAL_FAILURE,
@@ -21,15 +22,15 @@ use escape_proto::raw;
 use escape_proto::reliable::CHANNEL_MUX;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant as TokioInstant, timeout};
 use tracing::{info, warn};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_TCP_CONNS: usize = 256;
+const TCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Locks the shared state. A panic aborts the process in release builds, so a
-/// poisoned lock only shows up in tests, where carrying on is fine.
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -198,6 +199,18 @@ struct Outgoing {
     peer: SocketAddr,
 }
 
+struct UdpOutcome {
+    opens: Vec<OpenTask>,
+    packets: Vec<Vec<u8>>,
+    outgoing: Vec<Outgoing>,
+}
+
+struct TcpOutcome {
+    opens: Vec<OpenTask>,
+    packets: Vec<Vec<u8>>,
+    reply: Option<Vec<u8>>,
+}
+
 impl TaskEvent {
     fn key(&self) -> (u32, u8) {
         match self {
@@ -234,11 +247,10 @@ struct State {
     last_active: HashMap<(u32, u8), Instant>,
     streams: HashMap<(u32, u8), SessionStreams>,
     lazy: HashMap<(u32, u8), LazyQuery>,
+    raw_peers: HashMap<(u32, u8), SocketAddr>,
     lazy_enabled: bool,
     max_streams: usize,
     key: Option<escape_proto::crypto::Key>,
-    /// One clock for every endpoint. A session outlives any single TCP
-    /// connection, so its timestamps must not restart with each connection.
     clock: Instant,
     session_idle: Duration,
     max_sessions: usize,
@@ -256,6 +268,7 @@ impl State {
             last_active: HashMap::new(),
             streams: HashMap::new(),
             lazy: HashMap::new(),
+            raw_peers: HashMap::new(),
             lazy_enabled: cfg.lazy_enabled,
             max_streams: cfg.max_streams.max(1),
             key: cfg.key,
@@ -276,9 +289,6 @@ impl State {
         self.clock.elapsed().as_secs_f64()
     }
 
-    /// Answers ordinary DNS queries for the tunnel domain itself, so that
-    /// resolvers can follow the delegation and clients can discover the
-    /// authoritative address without speaking the tunnel protocol.
     fn plain_reply(&self, wire: &[u8]) -> Option<Vec<u8>> {
         if !self.plain_enabled {
             return None;
@@ -288,15 +298,15 @@ impl State {
         if q.qclass != CLASS_IN {
             return None;
         }
-        if q.name != self.domain && !q.name.ends_with(&self.domain) {
+        let at_apex = q.name.eq_ignore_ascii_case(&self.domain);
+        let at_ns = q.name.eq_ignore_ascii_case(&self.ns_name);
+        if !at_ns && !q.name.ends_with(&self.domain) {
             return None;
         }
 
         let mut answers = Vec::new();
         let mut authority = Vec::new();
         let mut rcode = RCODE_NOERROR;
-        let at_apex = q.name.eq_ignore_ascii_case(&self.domain);
-        let at_ns = q.name.eq_ignore_ascii_case(&self.ns_name);
         if at_apex || at_ns {
             match q.qtype {
                 TYPE_A => {
@@ -353,19 +363,14 @@ impl State {
         ))
     }
 
-    /// Drops a session's endpoint and its SOCKS streams. Dropping the stream
-    /// table closes each stream task's channel, which ends the task and its
-    /// outbound TCP connection.
     fn evict(&mut self, key: (u32, u8)) {
         self.sessions.remove(&key);
         self.last_active.remove(&key);
         self.streams.remove(&key);
         self.lazy.remove(&key);
+        self.raw_peers.remove(&key);
     }
 
-    /// Evicts every session that has sent nothing for `session_idle`. Clients
-    /// poll continuously, so these are clients that went away, or sessions
-    /// left behind when a client restarted its tunnel under a new id.
     fn evict_idle(&mut self, now: Instant) -> usize {
         let idle: Vec<_> = self
             .last_active
@@ -379,23 +384,40 @@ impl State {
         idle.len()
     }
 
+    fn eviction_candidate(&self) -> Option<(u32, u8)> {
+        if self.key.is_some() {
+            let unauth = self
+                .last_active
+                .iter()
+                .filter(|(k, _)| {
+                    self.sessions
+                        .get(*k)
+                        .is_some_and(|ep| !ep.is_authenticated())
+                })
+                .min_by_key(|(_, t)| **t)
+                .map(|(k, _)| *k);
+            if unauth.is_some() {
+                return unauth;
+            }
+        }
+        self.last_active
+            .iter()
+            .min_by_key(|(_, t)| **t)
+            .map(|(k, _)| *k)
+    }
+
     fn endpoint(&mut self, session: [u8; 4], kind: u8) -> Option<&mut Endpoint> {
         let key = (u32::from_be_bytes(session), kind);
         if !self.sessions.contains_key(&key) {
             if self.sessions.len() >= self.max_sessions {
-                let oldest = self
-                    .last_active
-                    .iter()
-                    .min_by_key(|(_, t)| **t)
-                    .map(|(k, _)| *k);
-                if let Some(oldest) = oldest {
+                if let Some(oldest) = self.eviction_candidate() {
                     self.evict(oldest);
                 }
             }
             let mut ep =
                 Endpoint::server(self.domain.clone(), session, WireMode::fallback()).ok()?;
             ep.set_max_cwnd(self.window);
-            ep.set_key(self.key);
+            ep.set_key(self.key.clone());
             ep.auto_mode = false;
             ep.next_caps_probe = f64::INFINITY;
             if kind == 2 {
@@ -407,19 +429,32 @@ impl State {
         self.sessions.get_mut(&key)
     }
 
-    fn downstream(&mut self, packet: &[u8]) -> Option<Outgoing> {
-        let key = self
-            .last_active
-            .iter()
-            .max_by_key(|(_, t)| **t)
-            .map(|(k, _)| *k);
+    fn downstream(&mut self, packet: &[u8]) -> Vec<Outgoing> {
+        let key = if self.key.is_some() {
+            self.last_active
+                .iter()
+                .filter(|(k, _)| {
+                    self.sessions
+                        .get(*k)
+                        .is_some_and(|ep| ep.is_authenticated())
+                })
+                .max_by_key(|(_, t)| **t)
+                .map(|(k, _)| *k)
+        } else {
+            self.last_active
+                .iter()
+                .filter(|(k, _)| self.sessions.get(*k).is_some_and(|ep| ep.tunnel_used()))
+                .max_by_key(|(_, t)| **t)
+                .or_else(|| self.last_active.iter().max_by_key(|(_, t)| **t))
+                .map(|(k, _)| *k)
+        };
         if let Some(key) = key {
             if let Some(ep) = self.sessions.get_mut(&key) {
                 let _ = ep.queue_packet(packet);
             }
-            return self.flush_lazy(key);
+            return self.flush_session(key);
         }
-        None
+        Vec::new()
     }
 
     fn hold_lazy(&mut self, key: (u32, u8), peer: SocketAddr, query: escape_core::ServerQuery) {
@@ -428,8 +463,6 @@ impl State {
         }
     }
 
-    /// Sends this query's response, or keeps the query in hand when there is
-    /// nothing to send yet. Downstream data flushes the held query later.
     fn respond_and_hold(
         &mut self,
         key: (u32, u8),
@@ -439,8 +472,19 @@ impl State {
         if key.1 != 0 {
             return Vec::new();
         }
-        self.lazy.remove(&key);
+        let prev = self.lazy.remove(&key);
         let now = self.now();
+        let mut out = Vec::new();
+        if let Some(old) = prev {
+            if let Some(ep) = self.sessions.get_mut(&key) {
+                if let Ok(reply) = ep.server_respond(&old.query, now) {
+                    out.push(Outgoing {
+                        wire: reply.wire,
+                        peer: old.peer,
+                    });
+                }
+            }
+        }
         let reply = match self.sessions.get_mut(&key) {
             Some(ep) => match ep.server_respond(&query, now) {
                 Ok(reply) => Some(reply),
@@ -454,17 +498,16 @@ impl State {
         match reply {
             Some(reply) if reply.deferred && query.caps.is_none() && self.lazy_enabled => {
                 self.hold_lazy(key, peer, query);
-                Vec::new()
             }
-            Some(reply) => vec![Outgoing {
+            Some(reply) => out.push(Outgoing {
                 wire: reply.wire,
                 peer,
-            }],
-            None => Vec::new(),
+            }),
+            None => {}
         }
+        out
     }
 
-    /// Answers a held UDP query when downstream data becomes available.
     fn flush_lazy(&mut self, key: (u32, u8)) -> Option<Outgoing> {
         if !self.lazy_enabled || key.1 != 0 {
             return None;
@@ -492,6 +535,173 @@ impl State {
                 None
             }
         }
+    }
+
+    fn flush_raw(&mut self, key: (u32, u8)) -> Vec<Outgoing> {
+        if key.1 != 2 {
+            return Vec::new();
+        }
+        let Some(&peer) = self.raw_peers.get(&key) else {
+            return Vec::new();
+        };
+        let now = self.now();
+        let Some(ep) = self.sessions.get_mut(&key) else {
+            return Vec::new();
+        };
+        if !ep.has_work(now) {
+            return Vec::new();
+        }
+        let session = ep.session;
+        ep.poll_raw_if_needed(now, 16)
+            .into_iter()
+            .map(|frame| Outgoing {
+                wire: raw::encode(&session, &frame),
+                peer,
+            })
+            .collect()
+    }
+
+    fn flush_session(&mut self, key: (u32, u8)) -> Vec<Outgoing> {
+        match key.1 {
+            0 => self.flush_lazy(key).into_iter().collect(),
+            2 => self.flush_raw(key),
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_raw_packet(
+        &mut self,
+        session: [u8; 4],
+        frame: &[u8],
+        peer: SocketAddr,
+        echo: bool,
+    ) -> UdpOutcome {
+        let key = session_key(session, 2);
+        let is_ping = decode_frame(frame).is_ok_and(|f| f.kind == FrameKind::Ping);
+        let now = self.now();
+        let Some(ep) = self.endpoint(session, 2) else {
+            return UdpOutcome {
+                opens: Vec::new(),
+                packets: Vec::new(),
+                outgoing: Vec::new(),
+            };
+        };
+        let records = ep.on_raw_frame(frame, now).unwrap_or_default();
+        self.raw_peers.insert(key, peer);
+        let opens = self.handle_incoming(key, records.mux);
+        let mut packets = Vec::new();
+        if echo {
+            if let Some(ep) = self.sessions.get_mut(&key) {
+                for pkt in &records.packets {
+                    let _ = ep.queue_packet(pkt);
+                }
+            }
+        } else {
+            packets = records.packets;
+        }
+        let mut outgoing = self.flush_raw(key);
+        if outgoing.is_empty() && is_ping {
+            if let Some(ep) = self.sessions.get(&key) {
+                let ctrl = ep.tunnel.control_frame(now);
+                outgoing.push(Outgoing {
+                    wire: raw::encode(&session, &ctrl),
+                    peer,
+                });
+            }
+        }
+        UdpOutcome {
+            opens,
+            packets,
+            outgoing,
+        }
+    }
+
+    fn handle_udp_dns(
+        &mut self,
+        wire: &[u8],
+        session: [u8; 4],
+        peer: SocketAddr,
+        echo: bool,
+    ) -> Result<UdpOutcome, escape_core::CoreError> {
+        let key = session_key(session, 0);
+        let now = self.now();
+        let mut query = {
+            let Some(ep) = self.endpoint(session, 0) else {
+                return Ok(UdpOutcome {
+                    opens: Vec::new(),
+                    packets: Vec::new(),
+                    outgoing: Vec::new(),
+                });
+            };
+            ep.server_process(wire, now, Transport::Udp)?
+        };
+        let in_packets = std::mem::take(&mut query.packets);
+        let mux = std::mem::take(&mut query.mux);
+        let opens = self.handle_incoming(key, mux);
+        let mut packets = Vec::new();
+        if echo {
+            if let Some(ep) = self.sessions.get_mut(&key) {
+                for pkt in &in_packets {
+                    let _ = ep.queue_packet(pkt);
+                }
+            }
+        } else {
+            packets = in_packets;
+        }
+        let outgoing = self.respond_and_hold(key, peer, query);
+        Ok(UdpOutcome {
+            opens,
+            packets,
+            outgoing,
+        })
+    }
+
+    fn handle_tcp_dns(
+        &mut self,
+        wire: &[u8],
+        session: [u8; 4],
+        echo: bool,
+    ) -> Result<TcpOutcome, escape_core::CoreError> {
+        let key = session_key(session, 1);
+        let now = self.now();
+        let mut query = {
+            let Some(ep) = self.endpoint(session, 1) else {
+                return Ok(TcpOutcome {
+                    opens: Vec::new(),
+                    packets: Vec::new(),
+                    reply: None,
+                });
+            };
+            ep.server_process(wire, now, Transport::Tcp)?
+        };
+        let in_packets = std::mem::take(&mut query.packets);
+        let mux = std::mem::take(&mut query.mux);
+        let opens = self.handle_incoming(key, mux);
+        let reply = {
+            let Some(ep) = self.sessions.get_mut(&key) else {
+                return Ok(TcpOutcome {
+                    opens,
+                    packets: Vec::new(),
+                    reply: None,
+                });
+            };
+            ep.server_respond(&query, now)?
+        };
+        let mut packets = Vec::new();
+        if echo {
+            if let Some(ep) = self.sessions.get_mut(&key) {
+                for pkt in &in_packets {
+                    let _ = ep.queue_packet(pkt);
+                }
+            }
+        } else {
+            packets = in_packets;
+        }
+        Ok(TcpOutcome {
+            opens,
+            packets,
+            reply: Some(reply.wire),
+        })
     }
 
     fn queue_mux(&mut self, key: (u32, u8), frames: Vec<Vec<u8>>) {
@@ -650,11 +860,10 @@ impl State {
                 }
             }
         }
-        self.flush_lazy(event_key).into_iter().collect()
+        self.flush_session(event_key)
     }
 }
 
-/// Logs I/O errors at most once per second, counting the ones it skips.
 #[derive(Default)]
 struct ErrorLog {
     last: Option<Instant>,
@@ -925,6 +1134,28 @@ async fn server_stream_task(
     let _ = task_tx.send(TaskEvent::Closed { key, stream_id });
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(s) = sigterm.as_mut() {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -1092,7 +1323,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut st = lock(&state_tun);
                 st.downstream(&pkt)
             };
-            if let Some(out) = outgoing {
+            for out in outgoing {
                 let _ = tun_lazy.send(out);
             }
         }
@@ -1121,9 +1352,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 res = udp.recv_from(&mut buf) => {
-                    // Errors here are per-datagram (on some platforms an ICMP error from
-                    // an earlier send surfaces on the next receive), so they must not
-                    // stop the listener.
                     match res {
                         Ok(v) => v,
                         Err(e) => {
@@ -1137,39 +1365,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some((session, frame)) = raw::decode(&buf[..n]) else {
                     continue;
                 };
-                let key = session_key(session, 2);
-                let (frames, records) = {
-                    let mut st = lock(&udp_state);
-                    let now = st.now();
-                    let Some(ep) = st.endpoint(session, 2) else {
-                        continue;
-                    };
-                    let records = ep.on_raw_frame(frame, now).unwrap_or_default();
-                    let frames = ep.poll_raw(now, 1);
-                    (frames, records)
-                };
-                let opens = {
-                    let mut st = lock(&udp_state);
-                    st.handle_incoming(key, records.mux)
-                };
-                spawn_opens(opens, &udp_task_tx, &udp_acl, idle);
-                for frame in frames {
-                    let packet = raw::encode(&session, &frame);
-                    if let Err(e) = udp.send_to(&packet, peer).await {
+                let outcome = lock(&udp_state).handle_raw_packet(session, frame, peer, echo);
+                spawn_opens(outcome.opens, &udp_task_tx, &udp_acl, idle);
+                for pkt in outcome.packets {
+                    let _ = udp_out.send(pkt);
+                }
+                for out in outcome.outgoing {
+                    if let Err(e) = udp.send_to(&out.wire, out.peer).await {
                         udp_errors.report("udp send", &e);
                         break;
-                    }
-                }
-                if echo {
-                    let mut st = lock(&udp_state);
-                    if let Some(ep) = st.endpoint(session, 2) {
-                        for pkt in &records.packets {
-                            let _ = ep.queue_packet(pkt);
-                        }
-                    }
-                } else {
-                    for pkt in records.packets {
-                        let _ = udp_out.send(pkt);
                     }
                 }
                 continue;
@@ -1184,45 +1388,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 continue;
             };
-            let key = session_key(session, 0);
-            let mut query = {
-                let mut st = lock(&udp_state);
-                let now = st.now();
-                let Some(ep) = st.endpoint(session, 0) else {
+            let outcome = match lock(&udp_state).handle_udp_dns(&buf[..n], session, peer, echo) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("udp query: {e}");
                     continue;
-                };
-                match ep.server_process(&buf[..n], now, Transport::Udp) {
-                    Ok(query) => query,
-                    Err(e) => {
-                        warn!("udp query: {e}");
-                        continue;
-                    }
                 }
             };
-            let packets = std::mem::take(&mut query.packets);
-            let mux = std::mem::take(&mut query.mux);
-            let opens = {
-                let mut st = lock(&udp_state);
-                st.handle_incoming(key, mux)
-            };
-            spawn_opens(opens, &udp_task_tx, &udp_acl, idle);
-            if echo {
-                let mut st = lock(&udp_state);
-                if let Some(ep) = st.endpoint(session, 0) {
-                    for pkt in &packets {
-                        let _ = ep.queue_packet(pkt);
-                    }
-                }
-            } else {
-                for pkt in packets {
-                    let _ = udp_out.send(pkt);
-                }
+            spawn_opens(outcome.opens, &udp_task_tx, &udp_acl, idle);
+            for pkt in outcome.packets {
+                let _ = udp_out.send(pkt);
             }
-            let outgoing = {
-                let mut st = lock(&udp_state);
-                st.respond_and_hold(key, peer, query)
-            };
-            for out in outgoing {
+            for out in outcome.outgoing {
                 if let Err(e) = udp.send_to(&out.wire, out.peer).await {
                     udp_errors.report("udp send", &e);
                 }
@@ -1237,8 +1414,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tcp_domain = domain.clone();
     let tcp_task_tx = task_tx.clone();
     let tcp_acl = acl.clone();
+    let tcp_sem = Arc::new(Semaphore::new(MAX_TCP_CONNS));
+    let tcp_idle = session_idle.clamp(Duration::from_secs(10), Duration::from_secs(120));
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
-        let (stream, peer) = tcp.accept().await?;
+        let (stream, peer) = tokio::select! {
+            _ = &mut shutdown => {
+                info!("shutting down");
+                return Ok(());
+            }
+            res = tcp.accept() => res?,
+        };
+        let Ok(permit) = tcp_sem.clone().try_acquire_owned() else {
+            warn!("tcp connection limit reached; rejecting {peer}");
+            continue;
+        };
         let state = tcp_state.clone();
         let out = tcp_out.clone();
         let domain = tcp_domain.clone();
@@ -1246,13 +1437,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let acl = tcp_acl.clone();
         let echo = args.echo;
         tokio::spawn(async move {
-            if let Err(e) =
-                handle_tcp(stream, peer, state, out, domain, task_tx, acl, idle, echo).await
+            let _permit = permit;
+            if let Err(e) = handle_tcp(
+                stream, peer, state, out, domain, task_tx, acl, idle, tcp_idle, echo,
+            )
+            .await
             {
                 warn!("tcp {peer}: {e}");
             }
         });
     }
+}
+
+async fn write_tcp_dns(stream: &mut TcpStream, wire: &[u8]) -> io::Result<()> {
+    let n = u16::try_from(wire.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dns tcp reply too large"))?;
+    timeout(TCP_IO_TIMEOUT, async {
+        stream.write_all(&n.to_be_bytes()).await?;
+        stream.write_all(wire).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp write timed out"))?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1265,77 +1470,42 @@ async fn handle_tcp(
     task_tx: mpsc::UnboundedSender<TaskEvent>,
     acl: Acl,
     idle: Duration,
+    tcp_idle: Duration,
     echo: bool,
 ) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
+    let mut buf = Vec::new();
     loop {
         let mut len_buf = [0u8; 2];
-        if stream.read_exact(&mut len_buf).await.is_err() {
-            return Ok(());
+        match timeout(tcp_idle, stream.read_exact(&mut len_buf)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => return Ok(()),
         }
         let len = u16::from_be_bytes(len_buf) as usize;
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
+        buf.resize(len, 0);
+        timeout(TCP_IO_TIMEOUT, stream.read_exact(&mut buf))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp read timed out"))??;
         let Some(session) = session_of(&buf, &domain) else {
             let reply = lock(&state).plain_reply(&buf);
             if let Some(reply) = reply {
-                let n = reply.len() as u16;
-                stream.write_all(&n.to_be_bytes()).await?;
-                stream.write_all(&reply).await?;
+                write_tcp_dns(&mut stream, &reply).await?;
             }
             continue;
         };
-        let key = session_key(session, 1);
-        let mut query = {
-            let mut st = lock(&state);
-            let now = st.now();
-            let Some(ep) = st.endpoint(session, 1) else {
+        let outcome = match lock(&state).handle_tcp_dns(&buf, session, echo) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("tcp {peer} query: {e}");
                 continue;
-            };
-            match ep.server_process(&buf, now, Transport::Tcp) {
-                Ok(query) => query,
-                Err(e) => {
-                    warn!("tcp {peer} query: {e}");
-                    continue;
-                }
             }
         };
-        let packets = std::mem::take(&mut query.packets);
-        let mux = std::mem::take(&mut query.mux);
-        let opens = {
-            let mut st = lock(&state);
-            st.handle_incoming(key, mux)
-        };
-        spawn_opens(opens, &task_tx, &acl, idle);
-        if !echo {
-            for pkt in &packets {
-                let _ = out.send(pkt.clone());
-            }
+        spawn_opens(outcome.opens, &task_tx, &acl, idle);
+        for pkt in outcome.packets {
+            let _ = out.send(pkt);
         }
-        let reply = {
-            let mut st = lock(&state);
-            let now = st.now();
-            let Some(ep) = st.endpoint(session, 1) else {
-                continue;
-            };
-            match ep.server_respond(&query, now) {
-                Ok(reply) => reply,
-                Err(e) => {
-                    warn!("tcp {peer} response: {e}");
-                    continue;
-                }
-            }
-        };
-        let n = reply.wire.len() as u16;
-        stream.write_all(&n.to_be_bytes()).await?;
-        stream.write_all(&reply.wire).await?;
-        if echo {
-            let mut st = lock(&state);
-            if let Some(ep) = st.endpoint(session, 1) {
-                for pkt in &packets {
-                    let _ = ep.queue_packet(pkt);
-                }
-            }
+        if let Some(wire) = outcome.reply {
+            write_tcp_dns(&mut stream, &wire).await?;
         }
     }
 }
@@ -1398,6 +1568,19 @@ mod tests {
         let msg = Message::parse(&reply).unwrap();
         assert_eq!(msg.id, 7);
         assert!(msg.flags & escape_proto::dns::FLAG_AA != 0);
+        assert_eq!(msg.answers.len(), 1);
+        assert_eq!(msg.answers[0].rtype, TYPE_A);
+        assert_eq!(msg.answers[0].rdata, vec![203, 0, 113, 7]);
+    }
+
+    #[test]
+    fn plain_a_query_for_sibling_ns_name() {
+        let st = plain_state();
+        let reply = st
+            .plain_reply(&plain_query("tns.example.com", TYPE_A))
+            .unwrap();
+        let msg = Message::parse(&reply).unwrap();
+        assert_eq!(msg.rcode(), RCODE_NOERROR);
         assert_eq!(msg.answers.len(), 1);
         assert_eq!(msg.answers[0].rtype, TYPE_A);
         assert_eq!(msg.answers[0].rdata, vec![203, 0, 113, 7]);
@@ -1485,7 +1668,6 @@ mod tests {
         streams.tasks.insert(7, tx);
         st.streams.insert(session_key(sid(1), 0), streams);
 
-        // Session 2 stays active; session 1 has been silent past the limit.
         let later = Instant::now() + Duration::from_secs(61);
         st.last_active.insert(session_key(sid(2), 0), later);
         assert_eq!(st.evict_idle(later), 1);
@@ -1513,7 +1695,6 @@ mod tests {
         let mut st = state(2);
         st.endpoint(sid(1), 0).unwrap();
         st.endpoint(sid(2), 0).unwrap();
-        // Session 1 is the busy one, so the new session displaces session 2.
         st.last_active.insert(
             session_key(sid(1), 0),
             Instant::now() + Duration::from_secs(5),
@@ -1521,6 +1702,68 @@ mod tests {
         st.endpoint(sid(3), 0).unwrap();
 
         assert_eq!(st.sessions.len(), 2);
+        assert!(st.sessions.contains_key(&session_key(sid(1), 0)));
+        assert!(!st.sessions.contains_key(&session_key(sid(2), 0)));
+        assert!(st.sessions.contains_key(&session_key(sid(3), 0)));
+    }
+
+    #[test]
+    fn unauthenticated_flood_evicts_unauthenticated_before_authenticated() {
+        let key = escape_proto::crypto::derive_key("secret");
+        let mut st = State::new(StateConfig {
+            domain: Name::from_dotted("t.example.com").unwrap(),
+            ns_name: Name::from_dotted("ns.t.example.com").unwrap(),
+            public_ips: Vec::new(),
+            plain_enabled: false,
+            window: 128,
+            max_streams: 16,
+            key: Some(key.clone()),
+            session_idle: Duration::from_secs(60),
+            max_sessions: 2,
+            lazy_enabled: true,
+        });
+
+        let mut client = Endpoint::client(
+            Name::from_dotted("t.example.com").unwrap(),
+            sid(1),
+            WireMode::udp_txt(1232),
+        )
+        .unwrap();
+        client.set_key(Some(key));
+        client.auto_mode = false;
+        client.next_caps_probe = f64::INFINITY;
+
+        let mut now = 0.0;
+        for _ in 0..10 {
+            now += 0.01;
+            for q in client.client_poll(now, 2) {
+                let reply = st
+                    .endpoint(sid(1), 0)
+                    .unwrap()
+                    .server_on_query(&q.wire, now, Transport::Udp)
+                    .unwrap();
+                let _ = client.client_on_response(&reply.wire, now).unwrap();
+            }
+            if st
+                .sessions
+                .get(&session_key(sid(1), 0))
+                .is_some_and(|e| e.is_authenticated())
+            {
+                break;
+            }
+        }
+        assert!(
+            st.sessions
+                .get(&session_key(sid(1), 0))
+                .unwrap()
+                .is_authenticated()
+        );
+
+        let newer = Instant::now() + Duration::from_secs(10);
+        st.endpoint(sid(2), 0).unwrap();
+        st.last_active.insert(session_key(sid(2), 0), newer);
+        st.endpoint(sid(3), 0).unwrap();
+
         assert!(st.sessions.contains_key(&session_key(sid(1), 0)));
         assert!(!st.sessions.contains_key(&session_key(sid(2), 0)));
         assert!(st.sessions.contains_key(&session_key(sid(3), 0)));

@@ -4,7 +4,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use escape_core::{caps_probe_query, probe_modes};
-use escape_proto::dns::{Message, Name, Question, TYPE_A, TYPE_AAAA, TYPE_NS, encode_query};
+use escape_proto::dns::{
+    Message, Name, Question, RCODE_NOERROR, TYPE_A, TYPE_AAAA, TYPE_NS, encode_query,
+};
 use escape_proto::frame::Caps;
 use escape_proto::mode::WireMode;
 use escape_proto::name::{MODE_CODE_PROBE, session_label_code};
@@ -380,6 +382,7 @@ async fn probe_dns_udp(
     direct: bool,
 ) -> Option<Probe> {
     let mut fallback = None;
+    let mut buf = vec![0u8; 65535];
     for mode in probe_modes() {
         let Some((id, wire, _)) = caps_probe_query(domain, &session, mode) else {
             continue;
@@ -393,7 +396,6 @@ async fn probe_dns_udp(
         sock.connect(target).await.ok()?;
         let start = Instant::now();
         sock.send(&wire).await.ok()?;
-        let mut buf = vec![0u8; 65535];
         let Ok(Ok(n)) = timeout(DNS_PROBE_TIMEOUT, sock.recv(&mut buf)).await else {
             continue;
         };
@@ -401,7 +403,7 @@ async fn probe_dns_udp(
         let Ok(msg) = Message::parse(&buf[..n]) else {
             continue;
         };
-        if msg.id != id {
+        if msg.id != id || msg.rcode() != RCODE_NOERROR {
             continue;
         }
         let codec = WireCodec::new(
@@ -439,6 +441,9 @@ async fn probe_dns_tcp(
         let Some((id, wire, _)) = caps_probe_query(domain, &session, mode) else {
             continue;
         };
+        let Ok(len) = u16::try_from(wire.len()) else {
+            continue;
+        };
         let start = Instant::now();
         let Ok(stream) = timeout(DNS_PROBE_TIMEOUT, TcpStream::connect(target)).await else {
             continue;
@@ -447,7 +452,6 @@ async fn probe_dns_tcp(
             continue;
         };
         let _ = stream.set_nodelay(true);
-        let len = wire.len() as u16;
         if stream.write_all(&len.to_be_bytes()).await.is_err()
             || stream.write_all(&wire).await.is_err()
         {
@@ -466,7 +470,7 @@ async fn probe_dns_tcp(
         let Ok(msg) = Message::parse(&buf) else {
             continue;
         };
-        if msg.id != id {
+        if msg.id != id || msg.rcode() != RCODE_NOERROR {
             continue;
         }
         let codec = WireCodec::new(

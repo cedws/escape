@@ -5,8 +5,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 pub enum ClientTransport {
-    Udp { sock: UdpSocket, server: SocketAddr },
-    Tcp { stream: TcpStream, rx: Vec<u8> },
+    Udp {
+        sock: UdpSocket,
+        server: SocketAddr,
+    },
+    Tcp {
+        stream: TcpStream,
+        rx: Vec<u8>,
+        rx_pos: usize,
+    },
 }
 
 impl ClientTransport {
@@ -16,7 +23,8 @@ impl ClientTransport {
             stream.set_nodelay(true)?;
             Ok(Self::Tcp {
                 stream,
-                rx: Vec::new(),
+                rx: Vec::with_capacity(8192),
+                rx_pos: 0,
             })
         } else {
             let bind = if server.is_ipv4() {
@@ -48,7 +56,9 @@ impl ClientTransport {
                 Ok(())
             }
             Self::Tcp { stream, .. } => {
-                let len = wire.len() as u16;
+                let len = u16::try_from(wire.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "dns tcp message too large")
+                })?;
                 let mut framed = Vec::with_capacity(2 + wire.len());
                 framed.extend_from_slice(&len.to_be_bytes());
                 framed.extend_from_slice(wire);
@@ -60,30 +70,40 @@ impl ClientTransport {
     pub async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Udp { sock, .. } => sock.recv(buf).await,
-            Self::Tcp { stream, rx } => loop {
-                if rx.len() >= 2 {
-                    let len = u16::from_be_bytes([rx[0], rx[1]]) as usize;
+            Self::Tcp { stream, rx, rx_pos } => loop {
+                let avail = &rx[*rx_pos..];
+                if avail.len() >= 2 {
+                    let len = u16::from_be_bytes([avail[0], avail[1]]) as usize;
                     if len > buf.len() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "dns tcp message too large",
                         ));
                     }
-                    if rx.len() >= 2 + len {
-                        buf[..len].copy_from_slice(&rx[2..2 + len]);
-                        rx.drain(..2 + len);
+                    if avail.len() >= 2 + len {
+                        buf[..len].copy_from_slice(&avail[2..2 + len]);
+                        *rx_pos += 2 + len;
+                        if *rx_pos >= rx.len() {
+                            rx.clear();
+                            *rx_pos = 0;
+                        } else if *rx_pos >= 8192 && *rx_pos * 2 >= rx.len() {
+                            rx.drain(..*rx_pos);
+                            *rx_pos = 0;
+                        }
                         return Ok(len);
                     }
                 }
-                let mut tmp = [0u8; 8192];
-                let n = stream.read(&mut tmp).await?;
+                if *rx_pos > 0 && rx.len() == rx.capacity() {
+                    rx.drain(..*rx_pos);
+                    *rx_pos = 0;
+                }
+                let n = stream.read_buf(rx).await?;
                 if n == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "dns tcp connection closed",
                     ));
                 }
-                rx.extend_from_slice(&tmp[..n]);
             },
         }
     }
@@ -93,6 +113,7 @@ pub struct RawUdp {
     sock: UdpSocket,
     server: SocketAddr,
     session: [u8; 4],
+    rx_buf: Vec<u8>,
 }
 
 impl RawUdp {
@@ -108,6 +129,7 @@ impl RawUdp {
             sock,
             server,
             session,
+            rx_buf: vec![0u8; 65535],
         })
     }
 
@@ -121,10 +143,9 @@ impl RawUdp {
         Ok(())
     }
 
-    pub async fn recv_frame(&self, out: &mut [u8]) -> std::io::Result<usize> {
-        let mut buf = [0u8; 65535];
-        let n = self.sock.recv(&mut buf).await?;
-        let Some((session, frame)) = escape_proto::raw::decode(&buf[..n]) else {
+    pub async fn recv_frame(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.sock.recv(&mut self.rx_buf).await?;
+        let Some((session, frame)) = escape_proto::raw::decode(&self.rx_buf[..n]) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "not a raw tunnel packet",

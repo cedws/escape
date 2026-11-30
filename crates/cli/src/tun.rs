@@ -38,20 +38,13 @@ impl TunDevice {
         #[cfg(target_os = "macos")]
         {
             if self.has_af_header {
-                let mut tmp = [0u8; 65539];
-                let n = (&self.file).read(&mut tmp)?;
+                let mut hdr = [0u8; 4];
+                let mut bufs = [io::IoSliceMut::new(&mut hdr), io::IoSliceMut::new(buf)];
+                let n = (&self.file).read_vectored(&mut bufs)?;
                 if n < 4 {
                     return Ok(0);
                 }
-                let plen = n - 4;
-                if plen > buf.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "packet too large",
-                    ));
-                }
-                buf[..plen].copy_from_slice(&tmp[4..n]);
-                return Ok(plen);
+                return Ok(n - 4);
             }
         }
         (&self.file).read(buf)
@@ -61,10 +54,22 @@ impl TunDevice {
         #[cfg(target_os = "macos")]
         {
             if self.has_af_header {
-                let mut out = [0u8; 65539];
-                out[..4].copy_from_slice(&2u32.to_be_bytes());
-                out[4..4 + packet.len()].copy_from_slice(packet);
-                (&self.file).write_all(&out[..4 + packet.len()])?;
+                if packet.is_empty() {
+                    return Ok(());
+                }
+                let af: u32 = match packet[0] >> 4 {
+                    6 => libc::AF_INET6 as u32,
+                    _ => libc::AF_INET as u32,
+                };
+                let hdr = af.to_be_bytes();
+                let bufs = [io::IoSlice::new(&hdr), io::IoSlice::new(packet)];
+                let n = (&self.file).write_vectored(&bufs)?;
+                if n != hdr.len() + packet.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short write to utun",
+                    ));
+                }
                 return Ok(());
             }
         }
@@ -148,8 +153,9 @@ impl TunDevice {
                 let n = name
                     .strip_prefix("utun")
                     .and_then(|n| n.parse::<u32>().ok())
+                    .and_then(|n| n.checked_add(1))
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected utunN"))?;
-                vec![n + 1]
+                vec![n]
             }
             None => (0..64).collect(),
         };
@@ -239,12 +245,12 @@ impl TunDevice {
             .read(true)
             .write(true)
             .open("/dev/net/tun")?;
-        let names: Vec<String> = match requested {
-            Some(name) => vec![name.to_string()],
-            None => (0..16).map(|i| format!("tun{i}")).collect(),
+        let mut req = IfReq {
+            ifr_name: [0; 16],
+            ifr_flags: IFF_TUN | IFF_NO_PI,
+            pad: [0; 22],
         };
-        let mut last_err = io::Error::other("no tun interface available");
-        for name in names {
+        if let Some(name) = requested {
             let bytes = name.as_bytes();
             if bytes.len() >= 16 {
                 return Err(io::Error::new(
@@ -252,21 +258,14 @@ impl TunDevice {
                     "tun name too long",
                 ));
             }
-            let mut req = IfReq {
-                ifr_name: [0; 16],
-                ifr_flags: IFF_TUN | IFF_NO_PI,
-                pad: [0; 22],
-            };
             req.ifr_name[..bytes.len()].copy_from_slice(bytes);
-            let rc = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut req) };
-            if rc < 0 {
-                last_err = io::Error::last_os_error();
-                continue;
-            }
-            let end = req.ifr_name.iter().position(|&b| b == 0).unwrap_or(16);
-            let name = String::from_utf8_lossy(&req.ifr_name[..end]).to_string();
-            return Ok(Self { file, name });
         }
-        Err(last_err)
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut req) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let end = req.ifr_name.iter().position(|&b| b == 0).unwrap_or(16);
+        let name = String::from_utf8_lossy(&req.ifr_name[..end]).to_string();
+        Ok(Self { file, name })
     }
 }

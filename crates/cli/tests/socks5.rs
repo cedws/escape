@@ -414,3 +414,17 @@ async fn socks5_plaintext_client_rejected_by_keyed_server() {
         Ok(Ok((_stream, reply))) => panic!("unexpected SOCKS reply {reply}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socks5_auto_raw_with_key() {
+    let (_h, proxy) = start(
+        &["--socks-allow-private", "--key", "shared secret"],
+        "auto",
+        &["--key", "shared secret"],
+    )
+    .await;
+    let echo = echo_server().await;
+    let (mut stream, reply) = socks_connect(proxy, &SocksTarget::Ip(echo)).await.unwrap();
+    assert_eq!(reply, 0);
+    roundtrip(&mut stream, &[0xAB; 64 * 1024]).await;
+}

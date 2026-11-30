@@ -133,6 +133,11 @@ fn in_v4(ip: Ipv4Addr, net: [u8; 4], bits: u32) -> bool {
     u32::from(ip) & mask == u32::from(Ipv4Addr::from(net)) & mask
 }
 
+fn in_v6(ip: Ipv6Addr, net: u128, bits: u32) -> bool {
+    let mask = u128::MAX << (128 - bits);
+    u128::from(ip) & mask == net & mask
+}
+
 fn is_metadata(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4 == METADATA_V4,
@@ -149,11 +154,11 @@ fn is_blocked_by_default(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
-                || in_v4(v4, [0, 0, 0, 0], 8) // "this network"; 0.x reaches the local host
-                || in_v4(v4, [100, 64, 0, 0], 10) // carrier-grade NAT shared space
-                || in_v4(v4, [192, 0, 0, 0], 24) // IETF protocol assignments
-                || in_v4(v4, [198, 18, 0, 0], 15) // benchmarking
-                || in_v4(v4, [240, 0, 0, 0], 4) // reserved
+                || in_v4(v4, [0, 0, 0, 0], 8)
+                || in_v4(v4, [100, 64, 0, 0], 10)
+                || in_v4(v4, [192, 0, 0, 0], 24)
+                || in_v4(v4, [198, 18, 0, 0], 15)
+                || in_v4(v4, [240, 0, 0, 0], 4)
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
@@ -161,6 +166,10 @@ fn is_blocked_by_default(ip: IpAddr) -> bool {
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
                 || v6.is_multicast()
+                || in_v6(v6, 0x0000_0000_0000_0000_0000_0000_0000_0000, 96)
+                || in_v6(v6, 0x0000_0000_0000_0000_ffff_0000_0000_0000, 96)
+                || in_v6(v6, 0x0064_ff9b_0001_0000_0000_0000_0000_0000, 48)
+                || in_v6(v6, 0x0100_0000_0000_0000_0000_0000_0000_0000, 64)
         }
     }
 }

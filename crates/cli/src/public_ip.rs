@@ -138,13 +138,18 @@ fn parse_answer(msg: &Message) -> Option<IpAddr> {
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let oct = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
                 || v4.is_multicast()
-                || v4.octets()[0] == 0)
+                || oct[0] == 0
+                || (oct[0] == 100 && (oct[1] & 0xC0) == 64)
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+                || (oct[0] == 198 && (oct[1] & 0xFE) == 18)
+                || oct[0] >= 240)
         }
         IpAddr::V6(v6) => {
             !(v6.is_loopback()

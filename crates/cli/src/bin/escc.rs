@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use escape_cli::discover::{self, PathKind};
 use escape_cli::socks5::{self, ClientCommand, Socks5Config, StreamEvent};
 use escape_cli::transport::{ClientTransport, RawUdp};
@@ -20,10 +20,47 @@ use escape_proto::reliable::CHANNEL_MUX;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// How long the link may keep failing, with no packet received in between,
-/// before escc gives up and exits with an error.
 const LINK_DEAD_AFTER: Duration = Duration::from_secs(30);
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(15);
+const HOT_WINDOW: Duration = Duration::from_millis(200);
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CliMode {
+    Auto,
+    #[value(alias = "txt512")]
+    Fallback,
+    Txt1232,
+    Txt4096,
+    Null1232,
+    Null4096,
+    Private1232,
+    Private4096,
+    Tcp,
+    Direct,
+}
+
+impl CliMode {
+    fn to_wire(self) -> (WireMode, bool) {
+        match self {
+            CliMode::Auto | CliMode::Fallback => (WireMode::fallback(), false),
+            CliMode::Txt1232 => (WireMode::udp_txt(1232), false),
+            CliMode::Txt4096 => (WireMode::udp_txt(4096), false),
+            CliMode::Null1232 => (WireMode::udp_null(1232), false),
+            CliMode::Null4096 => (WireMode::udp_null(4096), false),
+            CliMode::Private1232 => (
+                WireMode::udp_null(1232).with_record(RecordType::Private),
+                false,
+            ),
+            CliMode::Private4096 => (
+                WireMode::udp_null(4096).with_record(RecordType::Private),
+                false,
+            ),
+            CliMode::Tcp => (WireMode::tcp(), true),
+            CliMode::Direct => (WireMode::direct_tcp(), true),
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "escc", about = "Escape tunnel client", version = escape_cli::VERSION)]
@@ -40,12 +77,8 @@ struct Args {
     server: Option<String>,
     #[arg(long, help = "tunnel domain, e.g. t.example.com")]
     domain: String,
-    #[arg(
-        long,
-        default_value = "auto",
-        help = "auto|fallback|txt1232|txt4096|null1232|null4096|private1232|private4096|tcp|direct"
-    )]
-    mode: String,
+    #[arg(long, value_enum, default_value_t = CliMode::Auto)]
+    mode: CliMode,
     #[arg(
         long,
         default_value_t = 255,
@@ -116,33 +149,14 @@ struct Args {
     window: usize,
     #[arg(
         long,
+        env = "ESCC_KEY",
+        hide_env_values = true,
         value_name = "KEY",
         help = "shared key for authentication and encryption"
     )]
     key: Option<String>,
     #[arg(long, default_value_t = 4000, help = "max DNS/raw packets per second")]
     qps: u32,
-}
-
-fn parse_mode(name: &str) -> (WireMode, bool) {
-    match name {
-        "fallback" | "txt512" => (WireMode::fallback(), false),
-        "txt1232" => (WireMode::udp_txt(1232), false),
-        "txt4096" => (WireMode::udp_txt(4096), false),
-        "null1232" => (WireMode::udp_null(1232), false),
-        "null4096" => (WireMode::udp_null(4096), false),
-        "private1232" => (
-            WireMode::udp_null(1232).with_record(RecordType::Private),
-            false,
-        ),
-        "private4096" => (
-            WireMode::udp_null(4096).with_record(RecordType::Private),
-            false,
-        ),
-        "tcp" => (WireMode::tcp(), true),
-        "direct" => (WireMode::direct_tcp(), true),
-        _ => (WireMode::fallback(), false),
-    }
 }
 
 fn apply_mode_limits(mut mode: WireMode, max_hostname: u16, max_fragment: u16) -> WireMode {
@@ -196,7 +210,6 @@ impl Link {
         matches!(self, Link::Dns(t) if t.is_tcp())
     }
 
-    /// Replaces a closed DNS-over-TCP connection with a new one.
     async fn reconnect(&mut self, target: SocketAddr) -> std::io::Result<()> {
         if let Link::Dns(t) = self {
             *t = ClientTransport::connect(target, true).await?;
@@ -226,9 +239,6 @@ impl Link {
     }
 }
 
-/// Tracks link failures so that transient ones (an ICMP error, a full send
-/// buffer, a resolver closing its TCP connection) are ridden out, while a link
-/// that stays dead ends the process with an error.
 struct LinkHealth {
     last_ok: Instant,
     last_warn: Option<Instant>,
@@ -273,7 +283,6 @@ impl LinkHealth {
         Ok(())
     }
 
-    /// Reconnects a TCP link, retrying until it succeeds or the link is dead.
     async fn reconnect(
         &mut self,
         link: &mut Link,
@@ -312,8 +321,6 @@ fn mode_for_path(kind: PathKind, caps: Option<escape_proto::Caps>) -> WireMode {
     mode
 }
 
-/// Switches mode mid-run; a tunnel that already carried traffic restarts under
-/// a new session id (see `Endpoint::set_mode`), which is worth a log line.
 fn set_mode_logged(
     endpoint: &mut Endpoint,
     mode: WireMode,
@@ -408,6 +415,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
+    if args.socks5_pass.is_some() && args.socks5_user.is_none() {
+        return Err("--socks5-pass requires --socks5-user".into());
+    }
+
     let domain = Name::from_dotted(&args.domain)?;
     let session: [u8; 4] = rand::random();
 
@@ -431,7 +442,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         endpoint.set_key(Some(escape_proto::crypto::derive_key(passphrase)));
     }
 
-    let (mut link, path_kind, link_target) = if args.mode == "auto" {
+    let (mut link, path_kind, link_target) = if args.mode == CliMode::Auto {
         let selected =
             discover::select_path(&domain, resolver, server_override, session, !args.no_raw).await;
         info!("selected path: {}", selected.describe());
@@ -455,11 +466,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             (Link::Dns(link), kind, selected.target)
         }
     } else {
-        let (mode, use_tcp) = parse_mode(&args.mode);
+        let (mode, use_tcp) = args.mode.to_wire();
         let mode = apply_mode_limits(mode, args.max_hostname, args.max_fragment);
         let target: SocketAddr = match server_override {
             Some(s) => s,
-            None if args.direct || args.mode == "direct" => {
+            None if args.direct || args.mode == CliMode::Direct => {
                 return Err("--direct/--mode direct requires --server".into());
             }
             None => resolver,
@@ -580,6 +591,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let start = Instant::now();
     let raw_path = link.is_raw();
+    let has_tun = tun_opt.is_some();
     let mut outstanding: HashMap<u16, Instant> = HashMap::new();
     let mut raw_sent: VecDeque<Instant> = VecDeque::new();
     let mut bucket = Bucket::new(args.qps);
@@ -589,6 +601,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_adapt = Instant::now();
     let mut last_retx = endpoint.tunnel.tx.retransmits;
     let mut last_sent = endpoint.tunnel.tx.segments_sent;
+    let mut last_decrypt_failures = 0u64;
+    let mut last_decrypt_warn: Option<Instant> = None;
+    let mut last_rx_data = Instant::now() - HOT_WINDOW;
     let idle_interval = Duration::from_secs(args.idle_ping_secs.max(1));
     let lazy_client = !args.no_lazy;
     let mut next_idle_ping = Duration::ZERO;
@@ -663,6 +678,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             raw_sent.pop_front();
                             match endpoint.on_raw_frame(&recv_buf[..n], now) {
                                 Ok(records) => {
+                                    if !records.packets.is_empty() || !records.mux.is_empty() {
+                                        last_rx_data = Instant::now();
+                                    }
                                     for pkt in records.packets {
                                         let _ = out_tx.send(pkt);
                                     }
@@ -686,6 +704,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             match endpoint.client_on_response(&recv_buf[..n], now) {
                                 Ok(event) => {
+                                    if !event.packets.is_empty() || !event.mux.is_empty() {
+                                        last_rx_data = Instant::now();
+                                    }
                                     for pkt in event.packets {
                                         let _ = out_tx.send(pkt);
                                     }
@@ -723,21 +744,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 next_idle_ping = start.elapsed() + idle_interval;
                             }
                         }
+                        let failures = endpoint.tunnel.decrypt_failures;
+                        if failures > last_decrypt_failures {
+                            last_decrypt_failures = failures;
+                            if last_decrypt_warn
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                            {
+                                warn!(
+                                    "record decryption failed ({failures} total); check that --key matches the server"
+                                );
+                                last_decrypt_warn = Some(Instant::now());
+                            }
+                        }
                     }
-                    // A stray or foreign datagram on the raw socket.
                     Err(e) if raw_path && e.kind() == std::io::ErrorKind::InvalidData => {
                         debug!("raw recv: {e}");
                     }
                     Err(e) if link.is_tcp() => {
+                        outstanding.clear();
                         health.reconnect(&mut link, link_target, &e).await?;
                     }
-                    Err(e) => health.error("link recv", &e)?,
+                    Err(e) => {
+                        if !raw_path {
+                            outstanding.clear();
+                        }
+                        health.error("link recv", &e)?;
+                    }
                 }
             }
             _ = ticker.tick() => {}
         }
 
         let now = start.elapsed();
+        let now_s = now.as_secs_f64();
         if raw_path {
             while let Some(t) = raw_sent.front() {
                 if t.elapsed() > Duration::from_secs(2) {
@@ -746,20 +785,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
             }
-            let max = bucket.take(args.window.saturating_sub(raw_sent.len()));
-            if max > 0 {
-                let frames = endpoint.poll_raw(now.as_secs_f64(), max);
-                for frame in frames {
-                    if let Err(e) = link.send_raw(&frame).await {
-                        health.error("raw send", &e)?;
-                        break;
+            let avail = args.window.saturating_sub(raw_sent.len());
+            if endpoint.has_work(now_s) {
+                let max = bucket.take(avail);
+                if max > 0 {
+                    let frames = endpoint.poll_raw_if_needed(now_s, max);
+                    for frame in frames {
+                        if let Err(e) = link.send_raw(&frame).await {
+                            health.error("raw send", &e)?;
+                            break;
+                        }
+                        raw_sent.push_back(Instant::now());
+                        next_idle_ping = now + idle_interval;
                     }
+                }
+            } else if now >= next_idle_ping && avail > 0 && bucket.take(1) > 0 {
+                let frame = endpoint.tunnel.control_frame(now_s);
+                if let Err(e) = link.send_raw(&frame).await {
+                    health.error("raw send", &e)?;
+                } else {
                     raw_sent.push_back(Instant::now());
+                    next_idle_ping = now + idle_interval;
                 }
             }
         } else {
             outstanding.retain(|_, t| t.elapsed() < Duration::from_secs(5));
-            let now_s = now.as_secs_f64();
             let idle_path = lazy_client
                 && !link.is_tcp()
                 && !matches!(
@@ -767,23 +817,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     RdataEncoding::TxtBase32 | RdataEncoding::TxtBase64
                 );
             let caps_due = endpoint.auto_mode && now_s >= endpoint.next_caps_probe;
-            let wants_window = !idle_path || endpoint.tunnel.tx.queued() > 0 || caps_due;
-            let active =
-                wants_window || endpoint.tunnel.tx.has_pending() || endpoint.tunnel.ack_pending();
-            let idle_due = idle_path && now >= next_idle_ping;
-            let limit = if wants_window {
-                args.window.saturating_sub(outstanding.len())
-            } else if active || idle_due {
-                1
-            } else {
-                0
-            };
-            let max_q = bucket.take(limit);
-            if max_q > 0 {
-                let queries = endpoint.client_poll(now_s, max_q);
+            let auth_in_flight = endpoint.is_encrypted() && !endpoint.is_authenticated();
+            let hot_rx = last_rx_data.elapsed() < HOT_WINDOW && (!mux.is_empty() || has_tun);
+            let avail = args.window.saturating_sub(outstanding.len());
+            let mut queries = Vec::new();
+            if endpoint.has_work(now_s) || caps_due {
+                let max_q = bucket.take(avail);
+                if max_q > 0 {
+                    queries = endpoint.client_poll_needed(now_s, max_q);
+                }
+            }
+            if queries.is_empty() {
+                let want_poll = if idle_path {
+                    if hot_rx {
+                        avail.min(8)
+                    } else if (outstanding.is_empty()
+                        && (!mux.is_empty() || has_tun || auth_in_flight))
+                        || now >= next_idle_ping
+                    {
+                        avail.min(1)
+                    } else {
+                        0
+                    }
+                } else if hot_rx {
+                    avail
+                } else if now >= next_idle_ping {
+                    avail.min(1)
+                } else {
+                    0
+                };
+                let max_q = bucket.take(want_poll);
+                if max_q > 0 {
+                    queries = endpoint.client_poll(now_s, max_q);
+                }
+            }
+            if !queries.is_empty() {
                 for q in queries {
                     if let Err(e) = link.send_dns(&q.wire).await {
                         if link.is_tcp() {
+                            outstanding.clear();
                             health.reconnect(&mut link, link_target, &e).await?;
                         } else {
                             health.error("dns send", &e)?;
@@ -792,9 +864,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     outstanding.insert(q.id, Instant::now());
                 }
-                if idle_path {
-                    next_idle_ping = now + idle_interval;
-                }
+                let next_wait = if idle_path {
+                    idle_interval
+                } else if !mux.is_empty()
+                    || has_tun
+                    || auth_in_flight
+                    || endpoint.tunnel.tx.has_pending()
+                    || !lazy_client
+                {
+                    ACTIVE_POLL_INTERVAL
+                } else {
+                    idle_interval
+                };
+                next_idle_ping = now + next_wait;
             }
         }
 

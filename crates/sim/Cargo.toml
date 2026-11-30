@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+clap.workspace = true
 escape-core.workspace = true
 escape-proto.workspace = true
 rand.workspace = true

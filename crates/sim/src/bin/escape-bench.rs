@@ -1,71 +1,61 @@
-use std::env;
-
+use clap::{Parser, ValueEnum};
 use escape_sim::{LinkConfig, SimConfig, default_cases, print_table, run_matrix};
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Scenario {
+    All,
+    Clean,
+    Resolver,
+    Lossy,
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "escape-bench",
+    about = "Simulated-network benchmark for escape"
+)]
+struct Args {
+    #[arg(long, default_value_t = 20.0)]
+    rtt: f64,
+    #[arg(long, default_value_t = 0.0)]
+    loss: f64,
+    #[arg(long, default_value_t = 2.0)]
+    down_mb: f64,
+    #[arg(long, default_value_t = 1.0)]
+    up_mb: f64,
+    #[arg(long, default_value_t = 100.0)]
+    link_mbps: f64,
+    #[arg(long, value_enum, default_value_t = Scenario::All)]
+    scenario: Scenario,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    csv: bool,
+}
+
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut rtt = 20.0;
-    let mut loss = 0.0;
-    let mut down_mb = 2.0;
-    let mut up_mb = 1.0;
-    let mut link = 100.0;
-    let mut json = false;
-    let mut csv = false;
-    let mut scenario = "all".to_string();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--rtt" => {
-                i += 1;
-                rtt = args[i].parse().unwrap_or(rtt);
-            }
-            "--loss" => {
-                i += 1;
-                loss = args[i].parse().unwrap_or(loss);
-            }
-            "--down-mb" => {
-                i += 1;
-                down_mb = args[i].parse().unwrap_or(down_mb);
-            }
-            "--up-mb" => {
-                i += 1;
-                up_mb = args[i].parse().unwrap_or(up_mb);
-            }
-            "--link-mbps" => {
-                i += 1;
-                link = args[i].parse().unwrap_or(link);
-            }
-            "--scenario" => {
-                i += 1;
-                scenario = args[i].clone();
-            }
-            "--json" => json = true,
-            "--csv" => csv = true,
-            _ => {}
-        }
-        i += 1;
-    }
+    let args = Args::parse();
 
     let base = SimConfig {
         link: LinkConfig {
-            rtt_ms: rtt,
-            loss,
-            link_mbps: link,
+            rtt_ms: args.rtt,
+            loss: args.loss,
+            link_mbps: args.link_mbps,
             resolver_qps: 0.0,
         },
-        down_bytes: (down_mb * 1024.0 * 1024.0) as u64,
-        up_bytes: (up_mb * 1024.0 * 1024.0) as u64,
+        down_bytes: (args.down_mb * 1024.0 * 1024.0) as u64,
+        up_bytes: (args.up_mb * 1024.0 * 1024.0) as u64,
         ..Default::default()
     };
 
     let mut scenarios: Vec<(&str, SimConfig)> = Vec::new();
-    if scenario == "all" || scenario == "clean" {
+    if matches!(args.scenario, Scenario::All | Scenario::Clean) {
         scenarios.push((
             "clean direct path: EDNS, NULL, mixed-case, OPT, QDCOUNT>1, TCP all available",
             SimConfig { ..base.clone() },
         ));
     }
-    if scenario == "all" || scenario == "resolver" {
+    if matches!(args.scenario, Scenario::All | Scenario::Resolver) {
         scenarios.push((
             "typical recursive resolver: UDP 1232, no NULL, case folded, no OPT, no QDCOUNT>1",
             SimConfig {
@@ -85,7 +75,7 @@ fn main() {
             },
         ));
     }
-    if scenario == "all" || scenario == "lossy" {
+    if matches!(args.scenario, Scenario::All | Scenario::Lossy) {
         scenarios.push((
             "lossy mobile path: 5% loss, 5 Mbps, EDNS 1232, TCP available",
             SimConfig {
@@ -104,7 +94,7 @@ fn main() {
     let cases = default_cases();
     let mut all_results = Vec::new();
     for (title, cfg) in &scenarios {
-        eprintln!("\n== {} ==", title);
+        eprintln!("\n== {title} ==");
         eprintln!(
             "rtt={:.0}ms loss={:.1}% link={:.0}Mbps down={:.1}MiB up={:.1}MiB",
             cfg.link.rtt_ms,
@@ -118,9 +108,9 @@ fn main() {
         all_results.extend(results);
     }
 
-    if json {
+    if args.json {
         println!("{}", escape_sim::json(&all_results));
-    } else if csv {
+    } else if args.csv {
         println!("{}", escape_sim::csv(&all_results));
     }
 }

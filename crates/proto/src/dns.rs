@@ -347,7 +347,8 @@ impl Message {
         let ar = u16::from_be_bytes([buf[10], buf[11]]) as usize;
 
         let mut pos = 12usize;
-        let mut questions = Vec::with_capacity(qd);
+        let max_q = buf.len().saturating_sub(pos) / 5;
+        let mut questions = Vec::with_capacity(qd.min(max_q));
         for _ in 0..qd {
             let name = Name::decode(buf, &mut pos)?;
             if pos + 4 > buf.len() {
@@ -427,7 +428,8 @@ impl Message {
 }
 
 fn parse_records(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<Record>, DnsError> {
-    let mut out = Vec::with_capacity(count);
+    let max_r = buf.len().saturating_sub(*pos) / 11;
+    let mut out = Vec::with_capacity(count.min(max_r));
     for _ in 0..count {
         let name = Name::decode(buf, pos)?;
         if *pos + 10 > buf.len() {
@@ -618,5 +620,13 @@ mod tests {
         let rdata = txt_rdata(&data);
         assert_eq!(rdata.len(), 600 + 3);
         assert_eq!(txt_data(&rdata).unwrap(), data);
+    }
+
+    #[test]
+    fn absurd_header_counts_fail_without_large_allocation() {
+        let crafted = [
+            0x00, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        assert_eq!(Message::parse(&crafted), Err(DnsError::Truncated));
     }
 }

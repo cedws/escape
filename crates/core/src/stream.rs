@@ -122,8 +122,19 @@ impl Flow {
         self.send_credit = self.send_credit.saturating_add(credit);
     }
 
-    fn on_recv(&mut self, len: usize) {
-        self.recv_outstanding = self.recv_outstanding.saturating_add(len as u32);
+    fn try_recv(&mut self, len: usize) -> bool {
+        let Ok(len) = u32::try_from(len) else {
+            return false;
+        };
+        let next = self
+            .recv_outstanding
+            .saturating_add(self.recv_consumed)
+            .saturating_add(len);
+        if next > DEFAULT_WINDOW {
+            return false;
+        }
+        self.recv_outstanding += len;
+        true
     }
 
     fn consumed(&mut self, stream_id: u32, n: u32) -> Option<Vec<u8>> {
@@ -170,6 +181,11 @@ impl ClientMux {
         address: Address,
         port: u16,
     ) -> Result<Vec<Vec<u8>>, MuxError> {
+        if let Address::Domain(ref d) = address {
+            if d.len() > u8::MAX as usize {
+                return Err(MuxError::DomainTooLong);
+            }
+        }
         if self.streams.contains_key(&stream_id) {
             return Err(MuxError::Duplicate(stream_id));
         }
@@ -235,7 +251,16 @@ impl ClientMux {
                 if stream.flow.recv_finished {
                     return Ok((Vec::new(), Vec::new()));
                 }
-                stream.flow.on_recv(frame.payload.len());
+                if !stream.flow.try_recv(frame.payload.len()) {
+                    self.streams.remove(&id);
+                    return Ok((
+                        vec![ClientAction::Reset {
+                            stream_id: id,
+                            reason: 1,
+                        }],
+                        vec![MuxFrame::new(id, MsgType::Rst, 1, &[]).encode()],
+                    ));
+                }
                 Ok((
                     vec![ClientAction::Data {
                         stream_id: id,
@@ -393,7 +418,16 @@ impl ServerMux {
                 if flow.recv_finished {
                     return Ok((Vec::new(), Vec::new()));
                 }
-                flow.on_recv(frame.payload.len());
+                if !flow.try_recv(frame.payload.len()) {
+                    self.streams.remove(&id);
+                    return Ok((
+                        vec![ServerAction::Reset {
+                            stream_id: id,
+                            reason: 1,
+                        }],
+                        vec![MuxFrame::new(id, MsgType::Rst, 1, &[]).encode()],
+                    ));
+                }
                 Ok((
                     vec![ServerAction::Data {
                         stream_id: id,
@@ -613,5 +647,37 @@ mod tests {
             .unwrap();
         assert!(actions.is_empty());
         assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn receive_window_violation_resets_stream() {
+        let mut m = ServerMux::new(4);
+        let open = Open {
+            address: addr(),
+            port: 80,
+            credit: DEFAULT_WINDOW,
+        };
+        m.on_frame(&MuxFrame::new(1, MsgType::Open, 0, &open.encode()).encode())
+            .unwrap();
+        let chunk = vec![0xAA; 32 * 1024];
+        for _ in 0..8 {
+            let (actions, frames) = m
+                .on_frame(&MuxFrame::new(1, MsgType::Data, 0, &chunk).encode())
+                .unwrap();
+            assert_eq!(actions.len(), 1);
+            assert!(frames.is_empty());
+        }
+        let (actions, frames) = m
+            .on_frame(&MuxFrame::new(1, MsgType::Data, 0, &[1]).encode())
+            .unwrap();
+        assert_eq!(
+            actions,
+            vec![ServerAction::Reset {
+                stream_id: 1,
+                reason: 1,
+            }]
+        );
+        assert_eq!(frames.len(), 1);
+        assert!(m.is_empty());
     }
 }

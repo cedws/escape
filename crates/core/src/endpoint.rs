@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use escape_proto::Tunnel;
-use escape_proto::crypto::Key;
+use escape_proto::crypto::{Key, derive_session_keys};
 use escape_proto::dns::{Message, Name};
 use escape_proto::frame::{
     CAP_CASE_OK, CAP_EDNS_SEEN, CAP_MULTIQ_SEEN, CAP_OPT_FORWARDED, CAP_RAW_NAME_OK, CAP_TCP, Caps,
@@ -13,10 +13,10 @@ use escape_proto::reliable::{CHANNEL_AUTH, CHANNEL_MUX, CHANNEL_TUN};
 use escape_proto::wire::{DecodedQuery, OPT_FRAME_CODE, WireCodec, WireError, caps_frame};
 use rand::Rng;
 
-const AUTH_REQUEST: u8 = 1;
-const AUTH_OK: u8 = 2;
+const AUTH_HELLO: u8 = 1;
+const AUTH_CHALLENGE: u8 = 2;
+const AUTH_FINISH: u8 = 3;
 const AUTH_NONCE_LEN: usize = 16;
-const AUTH_RETRY_SECS: f64 = 0.5;
 const MAX_PENDING_RECORDS: usize = 4096;
 
 fn random_nonce() -> [u8; AUTH_NONCE_LEN] {
@@ -113,7 +113,6 @@ pub struct Endpoint {
     authenticated: bool,
     auth_nonce: Option<[u8; AUTH_NONCE_LEN]>,
     server_nonce: Option<[u8; AUTH_NONCE_LEN]>,
-    last_auth_sent: f64,
     pending: VecDeque<(u8, Vec<u8>)>,
 }
 
@@ -136,9 +135,11 @@ impl Endpoint {
         let label = session_label_code(&session, mode_code);
         let codec = WireCodec::new(domain.clone(), mode, label.clone());
         let seg = Self::seg_size_for(role, &mode, &domain, label.len())?;
+        let mut tunnel = Tunnel::new(seg, 128);
+        tunnel.set_auth_context(session, role == Role::Client);
         Ok(Self {
             role,
-            tunnel: Tunnel::new(seg, 128),
+            tunnel,
             domain,
             session,
             mode,
@@ -161,7 +162,6 @@ impl Endpoint {
             authenticated: false,
             auth_nonce: None,
             server_nonce: None,
-            last_auth_sent: f64::NEG_INFINITY,
             pending: VecDeque::new(),
         })
     }
@@ -214,14 +214,16 @@ impl Endpoint {
         self.mode_code = mode_code;
         self.codec = WireCodec::new(self.domain.clone(), mode, label);
         self.tunnel = Tunnel::new(seg, self.max_cwnd);
-        self.tunnel.set_key(self.key);
+        self.tunnel
+            .set_auth_context(self.session, self.role == Role::Client);
+        self.tunnel.set_master_key(self.key.clone());
         if let Some(bytes) = carried {
             self.tunnel.tx.push_bytes(&bytes);
         }
         Ok(())
     }
 
-    fn tunnel_used(&self) -> bool {
+    pub fn tunnel_used(&self) -> bool {
         self.tunnel.tx.segments_sent > 0
             || self.tunnel.rx.bytes_received > 0
             || self.tunnel.rx.buffered() > 0
@@ -232,9 +234,8 @@ impl Endpoint {
         self.authenticated = false;
         self.auth_nonce = None;
         self.server_nonce = None;
-        self.last_auth_sent = f64::NEG_INFINITY;
         self.pending.clear();
-        self.tunnel.set_key(self.key);
+        self.tunnel.set_master_key(self.key.clone());
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -247,6 +248,15 @@ impl Endpoint {
 
     pub fn auth_started(&self) -> bool {
         self.auth_nonce.is_some()
+    }
+
+    pub fn has_work(&self, now: f64) -> bool {
+        let needs_auth = self.role == Role::Client
+            && self.key.is_some()
+            && !self.authenticated
+            && !self.auto_mode
+            && self.auth_nonce.is_none();
+        needs_auth || self.tunnel.has_work(now)
     }
 
     pub fn set_max_cwnd(&mut self, cwnd: usize) {
@@ -262,8 +272,13 @@ impl Endpoint {
     }
 
     pub fn poll_raw(&mut self, now: f64, max: usize) -> Vec<Vec<u8>> {
-        self.maybe_start_auth(now);
+        self.maybe_start_auth();
         self.tunnel.poll_frames(now, max)
+    }
+
+    pub fn poll_raw_if_needed(&mut self, now: f64, max: usize) -> Vec<Vec<u8>> {
+        self.maybe_start_auth();
+        self.tunnel.poll_frames_if_needed(now, max)
     }
 
     pub fn on_raw_frame(&mut self, bytes: &[u8], now: f64) -> Result<EndpointRecords, CoreError> {
@@ -298,49 +313,89 @@ impl Endpoint {
         Ok(())
     }
 
-    fn maybe_start_auth(&mut self, now: f64) {
-        if self.role != Role::Client || self.key.is_none() || self.authenticated || self.auto_mode {
+    fn maybe_start_auth(&mut self) {
+        if self.role != Role::Client
+            || self.key.is_none()
+            || self.authenticated
+            || self.auto_mode
+            || self.auth_nonce.is_some()
+        {
             return;
         }
-        let nonce = *self.auth_nonce.get_or_insert_with(random_nonce);
-        if now >= self.last_auth_sent + AUTH_RETRY_SECS {
-            self.last_auth_sent = now;
-            let mut payload = Vec::with_capacity(1 + AUTH_NONCE_LEN);
-            payload.push(AUTH_REQUEST);
-            payload.extend_from_slice(&nonce);
-            let _ = self.push_record(CHANNEL_AUTH, &payload);
-        }
+        let nonce = random_nonce();
+        self.auth_nonce = Some(nonce);
+        let mut payload = Vec::with_capacity(1 + AUTH_NONCE_LEN);
+        payload.push(AUTH_HELLO);
+        payload.extend_from_slice(&nonce);
+        let _ = self.push_record(CHANNEL_AUTH, &payload);
     }
 
     fn handle_auth(&mut self, payload: &[u8], replies: &mut Vec<(u8, Vec<u8>)>) {
-        if self.key.is_none() {
+        let Some(master) = self.key.clone() else {
             return;
-        }
+        };
         match self.role {
             Role::Client => {
-                if payload.len() != 1 + AUTH_NONCE_LEN * 2 || payload[0] != AUTH_OK {
+                if self.authenticated
+                    || payload.len() != 1 + AUTH_NONCE_LEN * 2
+                    || payload[0] != AUTH_CHALLENGE
+                {
                     return;
                 }
-                let Some(nonce) = self.auth_nonce else {
+                let Some(client_nonce) = self.auth_nonce else {
                     return;
                 };
-                if payload[1..1 + AUTH_NONCE_LEN] == nonce {
-                    self.authenticated = true;
-                }
-            }
-            Role::Server => {
-                if payload.len() != 1 + AUTH_NONCE_LEN || payload[0] != AUTH_REQUEST {
+                if payload[1..1 + AUTH_NONCE_LEN] != client_nonce {
                     return;
                 }
-                let mut client_nonce = [0u8; AUTH_NONCE_LEN];
-                client_nonce.copy_from_slice(&payload[1..]);
-                let server_nonce = *self.server_nonce.get_or_insert_with(random_nonce);
+                let mut server_nonce = [0u8; AUTH_NONCE_LEN];
+                server_nonce.copy_from_slice(&payload[1 + AUTH_NONCE_LEN..]);
+                self.server_nonce = Some(server_nonce);
+                let (c2s, s2c) =
+                    derive_session_keys(&master, &self.session, &client_nonce, &server_nonce);
+                let mut finish = Vec::with_capacity(1 + AUTH_NONCE_LEN);
+                finish.push(AUTH_FINISH);
+                finish.extend_from_slice(&server_nonce);
+                replies.push((CHANNEL_AUTH, finish));
+                self.tunnel.set_session_keys(c2s, s2c);
                 self.authenticated = true;
-                let mut reply = Vec::with_capacity(1 + AUTH_NONCE_LEN * 2);
-                reply.push(AUTH_OK);
-                reply.extend_from_slice(&client_nonce);
-                reply.extend_from_slice(&server_nonce);
-                replies.push((CHANNEL_AUTH, reply));
+            }
+            Role::Server => {
+                if self.authenticated {
+                    return;
+                }
+                match payload.first().copied() {
+                    Some(AUTH_HELLO) if payload.len() == 1 + AUTH_NONCE_LEN => {
+                        let mut client_nonce = [0u8; AUTH_NONCE_LEN];
+                        client_nonce.copy_from_slice(&payload[1..]);
+                        self.auth_nonce = Some(client_nonce);
+                        let server_nonce = *self.server_nonce.get_or_insert_with(random_nonce);
+                        let mut reply = Vec::with_capacity(1 + AUTH_NONCE_LEN * 2);
+                        reply.push(AUTH_CHALLENGE);
+                        reply.extend_from_slice(&client_nonce);
+                        reply.extend_from_slice(&server_nonce);
+                        replies.push((CHANNEL_AUTH, reply));
+                    }
+                    Some(AUTH_FINISH) if payload.len() == 1 + AUTH_NONCE_LEN => {
+                        let (Some(client_nonce), Some(server_nonce)) =
+                            (self.auth_nonce, self.server_nonce)
+                        else {
+                            return;
+                        };
+                        if payload[1..] != server_nonce {
+                            return;
+                        }
+                        let (c2s, s2c) = derive_session_keys(
+                            &master,
+                            &self.session,
+                            &client_nonce,
+                            &server_nonce,
+                        );
+                        self.tunnel.set_session_keys(s2c, c2s);
+                        self.authenticated = true;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -382,8 +437,44 @@ impl Endpoint {
         self.drain_all()
     }
 
+    pub fn client_poll_needed(&mut self, now: f64, max_queries: usize) -> Vec<Query> {
+        self.maybe_start_auth();
+        let mut out = Vec::new();
+        if now >= self.next_caps_probe {
+            if let Some(q) = self.build_caps_query(now) {
+                out.push(q);
+            }
+            self.next_caps_probe = now + self.caps_probe_interval;
+        }
+        let remaining = max_queries.saturating_sub(out.len());
+        if remaining == 0 {
+            return out;
+        }
+        let per_query = self.mode.frames_per_query().max(1);
+        let frames = self
+            .tunnel
+            .poll_frames_if_needed(now, remaining * per_query);
+        for chunk in frames.chunks(per_query) {
+            let chunk_vec = chunk.to_vec();
+            let id = rand::random::<u16>();
+            match self.codec.encode_query(id, &chunk_vec, true) {
+                Ok(wire) => out.push(Query { id, wire }),
+                Err(_) if chunk_vec.len() > 1 => {
+                    for frame in chunk_vec {
+                        let id = rand::random::<u16>();
+                        if let Ok(wire) = self.codec.encode_query(id, &[frame], true) {
+                            out.push(Query { id, wire });
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        out
+    }
+
     pub fn client_poll(&mut self, now: f64, max_queries: usize) -> Vec<Query> {
-        self.maybe_start_auth(now);
+        self.maybe_start_auth();
         let mut out = Vec::new();
         if now >= self.next_caps_probe {
             if let Some(q) = self.build_caps_query(now) {
@@ -597,14 +688,9 @@ impl Endpoint {
         if transport == Transport::Tcp {
             self.mode.max_segment = self.mode.max_segment.max(8192);
         }
-        let opt_down = if self.mode.opt_options {
-            self.mode.opt_down_bytes as usize * self.mode.opt_option_count as usize
-        } else {
-            0
-        };
         let seg = self
             .mode
-            .downstream_frame_capacity(255, 1, opt_down)
+            .downstream_frame_capacity(255, 1, 0)
             .min(self.mode.max_segment as usize)
             .saturating_sub(FRAME_HEADER_LEN)
             .max(16);
@@ -614,41 +700,25 @@ impl Endpoint {
     }
 
     fn pack_response(&mut self, dq: &DecodedQuery, now: f64) -> Vec<Vec<u8>> {
-        let opt_down = if self.mode.opt_options {
-            self.mode.opt_down_bytes as usize * self.mode.opt_option_count.max(1) as usize
-        } else {
-            0
-        };
         let budget = self
             .mode
-            .answer_budget(dq.qname_wire, dq.questions.len(), opt_down);
-        let seg = self.tunnel.frame_capacity();
-        let cost = 12 + self.mode.downstream.rdata_len(seg);
-        let ack_due = self.tunnel.ack_due(now);
-        let mut slots = if ack_due {
-            budget.saturating_sub(12) / cost.max(1)
-        } else {
-            budget / cost.max(1)
-        };
-        if !ack_due && slots == 0 {
-            slots = 1;
-        }
-        let max_frames = (slots + usize::from(ack_due)).max(1);
-        let mut frames = self.tunnel.poll_frames(now, max_frames);
-        while !frames.is_empty() {
-            let codec = WireCodec::new(self.domain.clone(), self.mode, dq.session_label.clone());
-            match codec.encode_response(dq, &frames) {
-                Ok(_) => break,
-                Err(WireError::ResponseTooLong) => {
-                    frames.pop();
-                }
-                Err(_) => break,
+            .answer_budget(dq.qname_wire, dq.questions.len(), 0);
+        let downstream = self.mode.downstream;
+        let mut used = 0usize;
+        let frames = self.tunnel.poll_frames_budget(now, 128, |payload_len| {
+            let cost = 12 + downstream.rdata_len(FRAME_HEADER_LEN + payload_len);
+            if used + cost <= budget {
+                used += cost;
+                true
+            } else {
+                false
             }
+        });
+        let codec = WireCodec::new(self.domain.clone(), self.mode, dq.session_label.clone());
+        if codec.encode_response(dq, &frames).is_ok() {
+            return frames;
         }
-        if frames.is_empty() {
-            frames.push(self.tunnel.control_frame(now));
-        }
-        frames
+        vec![self.tunnel.control_frame(now)]
     }
 
     fn build_caps(&self, dq: &DecodedQuery, nonce: u32, transport: Transport) -> Caps {
@@ -917,5 +987,55 @@ mod tests {
         run(&mut c, &mut servers, &mut now, "queued-early", |s, _| {
             s.received.iter().any(|p| p == b"queued-early")
         });
+    }
+
+    #[test]
+    fn mutual_auth_handshake_and_replay_rejection() {
+        let key = escape_proto::crypto::derive_key("shared secret");
+        let mode = WireMode::udp_txt(1232);
+        let mut c = client(mode);
+        c.set_key(Some(key.clone()));
+
+        let mut s = Endpoint::server(domain(), c.session, mode).unwrap();
+        s.set_key(Some(key.clone()));
+        s.auto_mode = false;
+        s.next_caps_probe = f64::INFINITY;
+
+        c.queue_packet(b"hello-auth").unwrap();
+        let first_queries = c.client_poll(0.0, 4);
+        assert!(!first_queries.is_empty());
+
+        let replay_wire = first_queries[0].wire.clone();
+        let mut s2 = Endpoint::server(domain(), c.session, mode).unwrap();
+        s2.set_key(Some(key));
+        s2.auto_mode = false;
+        s2.next_caps_probe = f64::INFINITY;
+        let _ = s2
+            .server_on_query(&replay_wire, 0.0, Transport::Udp)
+            .unwrap();
+        assert!(!s2.is_authenticated());
+
+        let mut now = 0.0;
+        let mut server_received = Vec::new();
+        for q in first_queries {
+            let reply = s.server_on_query(&q.wire, now, Transport::Udp).unwrap();
+            server_received.extend(reply.packets);
+            let _ = c.client_on_response(&reply.wire, now).unwrap();
+        }
+        for _ in 0..50 {
+            now += 0.01;
+            for q in c.client_poll(now, 4) {
+                let reply = s.server_on_query(&q.wire, now, Transport::Udp).unwrap();
+                server_received.extend(reply.packets);
+                let _ = c.client_on_response(&reply.wire, now).unwrap();
+            }
+            if c.is_authenticated()
+                && s.is_authenticated()
+                && server_received.iter().any(|p| p == b"hello-auth")
+            {
+                return;
+            }
+        }
+        panic!("mutual auth transfer did not complete");
     }
 }

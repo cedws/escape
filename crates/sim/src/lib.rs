@@ -435,13 +435,29 @@ pub fn print_table(results: &[SimResult]) {
     }
 }
 
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn json(results: &[SimResult]) -> String {
     let mut out = String::from("[\n");
     for (i, r) in results.iter().enumerate() {
         out.push_str(&format!(
             "  {{\"case\":\"{}\",\"mode\":\"{}\",\"down_mbps\":{:.4},\"up_mbps\":{:.4},\"overhead\":{:.4},\"retransmits\":{},\"loss_events\":{},\"elapsed_s\":{:.4},\"complete\":{}}}{}\n",
-            r.name,
-            r.mode,
+            escape_json(&r.name),
+            escape_json(&r.mode),
             r.down_mbps,
             r.up_mbps,
             r.overhead,
